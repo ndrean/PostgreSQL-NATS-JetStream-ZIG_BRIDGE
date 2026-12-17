@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { enrollAt, selectTenant, ZeBridge } from './libzb.ts';
+import { credsFileText, enrollAt, renewAt, selectTenant, ZeBridge } from './libzb.ts';
 
 // A stub transport (only createUser is used) and a fetch that answers from a script.
 const transport: any = { createUser: () => ({ publicKey: 'UTESTPUBLICKEY', seed: 'SUTESTSEED' }) };
@@ -102,4 +102,38 @@ test('an empty tenant mapping and a failed first read give distinct diagnostics'
   await client.resolveTenant();
   assert.match(warnings[1], /^Tenant resolution deferred: .*unavailable/);
   assert.equal(retries, 1);
+});
+
+const renewing: any = { nkeySign: () => ({ publicKey: 'UTESTPUBLICKEY', signature: new Uint8Array(64) }) };
+const identity: any = { version: 1, bridge_url: 'https://bridge.example.com', principal: 'demo-x', creds: credsFileText('eyJ.e30.sig', 'SUTESTSEED') };
+
+test('renew: a connect without a usable JWT retries a busy bridge, a running client does not', async () => {
+  let calls = scripted(503, 'down', 429, 200);
+  assert.equal((await renewAt(identity, renewing, true)).principal, 'demo-x');
+  assert.equal(calls.length, 4);
+  calls = scripted(503, 200);
+  await assert.rejects(renewAt(identity, renewing), /answered 503/);
+  assert.equal(calls.length, 1);
+  calls = scripted(403, 200);
+  await assert.rejects(renewAt(identity, renewing, true), /refused/);
+  assert.equal(calls.length, 1, 'a refusal is final');
+});
+
+test('connect: an expired JWT renews with patience, one still valid does not', async () => {
+  const jwt = (exp: number) => `h.${btoa(JSON.stringify({ iat: exp - 1000, exp }))}.s`;
+  const now = Math.floor(Date.now() / 1000);
+  const open = async (exp: number) => {
+    const client = Object.create(ZeBridge.prototype);
+    client.config = { natsUrl: 'nats://x', dbPath: 'x' };
+    client.platform = { name: 'test', identity: { load: async () => JSON.stringify({ ...identity, creds: credsFileText(jwt(exp), 'SUTESTSEED') }), save: async () => {} } };
+    client.transport = renewing;
+    client.appendLog = () => {};
+    await client.resolveIdentity();
+  };
+  let calls = scripted(503, 200);
+  await open(now - 10);
+  assert.equal(calls.length, 2, 'expired: the busy answer was retried');
+  calls = scripted(503, 200);
+  await open(now + 100);
+  assert.equal(calls.length, 1, 'still valid: carry on with the current JWT');
 });

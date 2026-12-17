@@ -55,12 +55,14 @@ BEGIN
     END IF;
     -- The writer's connection BUDGET, DB-enforced (outside the IF: applies on
     -- re-apply to existing roles). Inventory: one per mutation listener lane
-    -- (ZB_INGRESS_LANES, at most 8) + sweeper 1 + enrollment permits ≤4
-    -- (http_server caps them, connect_timeout=3 bounds a hang) + margin. 20 total,
-    -- with the reader's 10 still under a third of the cluster's default 100: the
-    -- bridge cannot starve it even through a bug — the budget is a rule in PG, not
-    -- prose. The bridge checks the arithmetic at every boot (preflight's 🔌 line).
-    ALTER ROLE ${POSTGRES_WRITER_USER} CONNECTION LIMIT 20;
+    -- (ZB_INGRESS_LANES, at most 8) + sweeper 1 + enrollments and renewals ≤32
+    -- (opened by a burst, closed after a minute unused; the timeouts bound a hang) +
+    -- margin. 45 total. With the reader's 10 that is over half of a cluster left at the
+    -- default max_connections of 100: raise it to 200, or lower this limit, and the
+    -- bridge serves fewer enrollments at once. It cannot starve the cluster even through
+    -- a bug — the budget is a rule in PG, not prose. The bridge checks the arithmetic at
+    -- every boot (preflight's 🔌 line).
+    ALTER ROLE ${POSTGRES_WRITER_USER} CONNECTION LIMIT 45;
 END;
 $$;
 

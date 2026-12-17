@@ -16,6 +16,7 @@ const std = @import("std");
 const http_respond = @import("http_respond.zig");
 const c = @import("c_imports.zig").c;
 const admin_invite = @import("admin_invite.zig");
+const Config = @import("config.zig");
 
 const out = std.debug.print;
 
@@ -134,10 +135,12 @@ pub fn run(init: *const std.process.Init) u8 {
     while (true) {
         const stream = server.accept(init.io) catch |err| switch (err) {
             error.SocketNotListening, error.Canceled => break,
-            error.ConnectionAborted, error.WouldBlock, error.ProcessFdQuotaExceeded, error.SystemFdQuotaExceeded, error.SystemResources => continue,
+            error.ConnectionAborted, error.WouldBlock => continue,
+            // As in http_server.zig: out of descriptors for a while is not the end of the demo.
             else => {
-                out("🔴 accept failed: {s}\n", .{@errorName(err)});
-                return 1;
+                out("⚠️  accept failed ({s}) — retrying\n", .{@errorName(err)});
+                std.Io.sleep(init.io, .fromMilliseconds(Config.Http.accept_retry_ms), .awake) catch break;
+                continue;
             },
         };
         if (demo.open_conns.load(.monotonic) >= max_connections) {
@@ -146,8 +149,11 @@ pub fn run(init: *const std.process.Init) u8 {
         }
         _ = demo.open_conns.fetchAdd(1, .monotonic);
         // `concurrent`, as in http_server.zig: a client that sends nothing must not hold
-        // the accept loop.
-        conns.concurrent(init.io, serve, .{ &demo, stream }) catch serve(&demo, stream);
+        // the accept loop, so without a thread for it the connection is closed.
+        conns.concurrent(init.io, serve, .{ &demo, stream }) catch {
+            _ = demo.open_conns.fetchSub(1, .monotonic);
+            stream.close(init.io);
+        };
     }
     return 0;
 }
@@ -159,7 +165,7 @@ fn serve(d: *Demo, stream: std.Io.net.Stream) void {
     var done = std.atomic.Value(bool).init(false);
     var watchdog: std.Io.Group = .init;
     defer watchdog.cancel(d.io);
-    watchdog.concurrent(d.io, cutSilent, .{ d, stream, &done }) catch {};
+    watchdog.concurrent(d.io, cutSilent, .{ d, stream, &done }) catch return;
 
     var read_buffer: [2048]u8 = undefined;
     var write_buffer: [1024]u8 = undefined;

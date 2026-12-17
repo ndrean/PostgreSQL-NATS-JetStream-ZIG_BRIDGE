@@ -676,7 +676,8 @@ fn openBox(a: std.mem.Allocator, text: []const u8) !*ClientBox {
             enroll.renewDue(cur.creds, cur.serverNow()))
         {
             const t_renew = enroll.steadyMillis();
-            if (enroll.renew(a, cur.*, cur.serverNow(), ca_file)) |fresh| {
+            const expired = if (enroll.jwtTimes(cur.creds)) |t| t.exp <= cur.serverNow() else false;
+            if (enroll.renew(a, cur.*, cur.serverNow(), ca_file, expired or force_renew)) |fresh| {
                 cur.deinit(a);
                 cur.* = fresh;
                 try enroll.save(a, id_path, cur.*);
@@ -688,7 +689,6 @@ fn openBox(a: std.mem.Allocator, text: []const u8) !*ClientBox {
                     unlinkLocal(db_given, id_path);
                     return error.EnrollFailed;
                 }
-                const expired = if (enroll.jwtTimes(cur.creds)) |t| t.exp <= cur.serverNow() else false;
                 if (expired) return error.EnrollFailed;
                 log.warn("zebridge: {s} — carrying on with the current JWT", .{enroll.last_failure orelse "renew failed"});
                 enroll.last_failure = null;
@@ -787,7 +787,7 @@ fn openBox(a: std.mem.Allocator, text: []const u8) !*ClientBox {
     var renewed_offset: i64 = 0;
     if (force_renew) if (renewal_url) |base| {
         const id: enroll.Identity = .{ .principal = principal, .creds = creds_text, .bridge_url = base };
-        var fresh = try enroll.renew(a, id, id.serverNow(), ca_file);
+        var fresh = try enroll.renew(a, id, id.serverNow(), ca_file, true);
         defer fresh.deinit(a);
         const replacement = try a.dupe(u8, fresh.creds);
         std.crypto.secureZero(u8, creds_text);
@@ -1380,7 +1380,7 @@ fn maybeRenew(b: *ClientBox, force: bool) bool {
     const id = loaded orelse enroll.Identity{ .bridge_url = b.renewal_url.?, .principal = b.principal, .creds = b.creds_text };
     // Another process sharing the identity may have renewed it already.
     const ours = force or enroll.renewDue(id.creds, b.serverNow());
-    var fresh = if (ours) (enroll.renew(a, id, b.serverNow(), b.ca_file) catch {
+    var fresh = if (ours) (enroll.renew(a, id, b.serverNow(), b.ca_file, false) catch {
         if (enroll.last_purge) {
             // §10kn: the next entry point (`zb_client_poll`, right after this) purges.
             b.c.revoked = true;

@@ -3,7 +3,7 @@
 
 The bridge may claim at most reader+writer role-limit connections of PostgreSQL's
 max_connections, BY CONSTRUCTION: `ALTER ROLE … CONNECTION LIMIT` in the init
-templates, a 4-permit pool on /enroll, connect_timeout on its dial. Every one of
+templates, 32 permits on /enroll and /renew, timeouts on their connections. Every one of
 those is a setting someone can change — so this scenario re-derives the whole
 claim from the LIVE system:
 
@@ -35,6 +35,9 @@ import zb
 
 HTTP = os.environ.get("ZB_BRIDGE_HTTP") or zb.http_base()
 PSQL_BIN = zb.PSQL.split()[0]   # the same psql binary the harness uses, not whatever is on PATH
+
+PERMITS = 32    # Config.Http.max_concurrent_enrolls
+BURST = PERMITS + 12   # over the permits, under the connection cap (80) with /metrics beside it
 
 
 def http_status(path: str, timeout: float = 5) -> int:
@@ -71,18 +74,18 @@ def main():
 
     # ── 1b. coherence: the writer budget must FIT its own consumers ───────────
     # one connection per mutation listener lane (ZB_INGRESS_LANES, the bridge's
-    # setting; 1 when unset) + the sweeper's reserved slot (1) + the 4 enroll
+    # setting; 1 when unset) + the sweeper's reserved slot (1) + the 32 enroll
     # permits. A limit below that lets an enrollment burst starve edge writes, or
     # the lanes the sweeper — the drift only this check (and the bridge's boot 🔌
-    # warning) sees. The template's 20 fits the maximum, 8 lanes.
+    # warning) sees. The template's 45 fits the maximum, 8 lanes.
     lanes = max(1, min(8, int(os.environ.get("ZB_INGRESS_LANES", "1") or 1)))
-    needs = lanes + 1 + 4
+    needs = lanes + 1 + PERMITS
     if writer > 0 and writer < needs:
-        zb.bad(f"writer limit {writer} < {needs} ({lanes} ingress lane(s) + sweeper + 4 enroll permits) — "
+        zb.bad(f"writer limit {writer} < {needs} ({lanes} ingress lane(s) + sweeper + {PERMITS} enroll permits) — "
                "an enroll burst can starve edge writes, or the lanes the sweeper")
         failed += 1
     elif writer > 0:
-        zb.ok(f"writer budget fits its consumers: {writer} ≥ {needs} ({lanes} ingress lane(s) + sweeper + 4 enroll permits)")
+        zb.ok(f"writer budget fits its consumers: {writer} ≥ {needs} ({lanes} ingress lane(s) + sweeper + {PERMITS} enroll permits)")
 
     # ── 2. the writer ceiling BITES ───────────────────────────────────────────
     # DATABASE_WRITER_URL is what .env.bridge carries; a run without it cannot prove
@@ -127,16 +130,16 @@ def main():
     else:
         def bogus(_):
             return http_status("/enroll?code=" + os.urandom(16).hex() + "&user_pubkey=U" + "A" * 55, timeout=10)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=13) as ex:
-            futs = [ex.submit(bogus, i) for i in range(12)]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=BURST + 1) as ex:
+            futs = [ex.submit(bogus, i) for i in range(BURST)]
             metrics_during = http_status("/metrics", timeout=10)
             codes = sorted(f.result() for f in futs)
         n503, n403 = codes.count(503), codes.count(403)
         if n503 >= 1 and n403 >= 1:
-            zb.ok(f"permit pool holds: burst of 12 → {n403}×403 (processed within budget), "
+            zb.ok(f"permit pool holds: burst of {BURST} → {n403}×403 (processed within budget), "
                   f"{n503}×503 (refused AT the permit)")
         else:
-            zb.bad(f"burst of 12 answered {codes} — expected a 403/503 mix; "
+            zb.bad(f"burst of {BURST} answered {codes} — expected a 403/503 mix; "
                    "the permit pool is gone or sized past the burst")
             failed += 1
         if metrics_during == 200:

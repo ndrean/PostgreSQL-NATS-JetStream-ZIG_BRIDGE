@@ -10,6 +10,7 @@ const drops_mod = @import("drops.zig");
 const limits = @import("limits.zig");
 const rls_guard = @import("rls_guard.zig");
 const rate_limit = @import("rate_limit.zig");
+const writer_pool = @import("writer_pool.zig");
 const pg_health = @import("pg_health.zig");
 const verdict_stats = @import("verdict_stats.zig");
 const wal_monitor = @import("wal_monitor.zig");
@@ -112,15 +113,17 @@ pub const Server = struct {
     enroll: ?EnrollCtx = null,
     /// Public account JWT source for leaf trust refresh; no seed is served.
     account_jwt_path: ?[]const u8 = null,
-    /// Concurrent enrollments in flight. Bounded separately from `open_conns`
-    /// because each one dials a PG writer connection — the resource a flood
+    /// Concurrent enrollments and renewals in flight. Bounded separately from `open_conns`
+    /// because each one holds a PG writer connection — the resource a flood
     /// actually starves (the bridge's own writer shares that Postgres). Refuse
     /// fast past the cap, same philosophy as the connection cap above.
     enroll_in_flight: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    /// How many at once: `Config.Http.max_concurrent_enrolls`, or fewer once preflight has
+    /// read a writer role limit that leaves less room (`writer_pool.permitsFor`).
+    enroll_permits: std.atomic.Value(u32) = std.atomic.Value(u32).init(Config.Http.max_concurrent_enrolls),
+    /// Their writer connections, kept open between requests. `run` closes them.
+    writers: writer_pool.Pool,
     thread: ?std.Thread = null,
-
-    /// Generous for a human-paced flow: enrollment is one click per onboarding.
-    const max_concurrent_enrolls: u32 = Config.Http.max_concurrent_enrolls;
 
     pub const EnrollCtx = struct {
         /// The WRITER connection string — redeeming an invite writes (used_at,
@@ -174,6 +177,7 @@ pub const Server = struct {
             .should_stop = should_stop,
             .metrics = metrics,
             .nats_publisher = nats_pub,
+            .writers = .{ .io = io },
             .thread = null,
         };
     }
@@ -293,25 +297,27 @@ pub const Server = struct {
         // called (possibly while this call was blocking). This allows shutdown to be used
         // as a concurrent cancellation mechanism." macOS needs the wake-up dial in stop().
         // Tasks serving connections. Awaited on the way out, so a response in flight is
-        // not cut off by shutdown.
+        // not cut off by shutdown — and only then are the writer connections they use closed.
+        defer self.writers.closeAll();
         var conns: std.Io.Group = .init;
         defer conns.cancel(self.io);
+        if (self.enroll != null) conns.concurrent(self.io, writer_pool.Pool.reapIdle, .{&self.writers}) catch |err| {
+            log.warn("⚠️  idle enrollment connections will stay open: {s}", .{@errorName(err)});
+        };
 
         while (!self.should_stop.load(.seq_cst)) {
             const stream = server.accept(self.io) catch |err| switch (err) {
                 error.SocketNotListening, error.Canceled => break,
-                // Transient: a peer that hung up between the SYN and the accept, or a
-                // momentary fd shortage. Losing the loop over either would take telemetry
-                // down for the life of the process.
-                error.ConnectionAborted,
-                error.WouldBlock,
-                error.ProcessFdQuotaExceeded,
-                error.SystemFdQuotaExceeded,
-                error.SystemResources,
-                => continue,
+                // A peer that hung up between the SYN and the accept.
+                error.ConnectionAborted, error.WouldBlock => continue,
+                // Everything else: a descriptor shortage, a network error Linux hands to
+                // `accept` for the pending connection. Losing the loop over one would take
+                // telemetry and enrollment down for the life of the process. The pause: a
+                // shortage outlasts the iteration, and the loop would spin on it.
                 else => {
-                    log.err("🔴 accept failed: {s}", .{@errorName(err)});
-                    break;
+                    log.warn("⚠️  accept failed ({s}) — retrying", .{@errorName(err)});
+                    std.Io.sleep(self.io, .fromMilliseconds(Config.Http.accept_retry_ms), .awake) catch break;
+                    continue;
                 },
             };
 
@@ -347,14 +353,13 @@ pub const Server = struct {
             // requests, nothing to count.
             //
             // Into a `Group` so shutdown can wait for in-flight responses instead of
-            // abandoning them. `ConcurrentDeadlock` is the one refusal worth handling: it
-            // means the runtime cannot promise a thread, and serving inline then is better
-            // than dropping the request — a stall is possible but a lost response is
-            // certain.
-            conns.concurrent(self.io, serviceStream, .{ self, stream }) catch {
-                // The runtime cannot promise a thread. Serving inline risks a stall;
-                // dropping guarantees a lost response, so this takes the risk.
-                serviceStream(self, stream);
+            // abandoning them. `ConcurrencyUnavailable` (no thread, no memory) closes the
+            // connection: served inline, one silent client would hold the accept loop, and
+            // with it every later one. `serviceStream` never ran, so its slot is released here.
+            conns.concurrent(self.io, serviceStream, .{ self, stream }) catch |err| {
+                log.warn("⚠️  connection closed, no thread to serve it: {s}", .{@errorName(err)});
+                _ = self.open_conns.fetchSub(1, .monotonic);
+                stream.close(self.io);
             };
         }
 
@@ -381,7 +386,12 @@ pub const Server = struct {
         var done = std.atomic.Value(bool).init(false);
         var watchdog: std.Io.Group = .init;
         defer watchdog.cancel(self.io);
-        watchdog.concurrent(self.io, receiveWatchdog, .{ self, stream, &done }) catch {};
+        // Without it nothing bounds the read below, and a silent client would keep its slot
+        // for good: close instead.
+        watchdog.concurrent(self.io, receiveWatchdog, .{ self, stream, &done }) catch |err| {
+            log.warn("⚠️  connection closed, no thread to time it out: {s}", .{@errorName(err)});
+            return;
+        };
 
         // Sized for what actually crosses this socket, because these are per-connection
         // and now multiplied by `max_connections`.
@@ -475,6 +485,34 @@ pub const Server = struct {
         return null;
     }
 
+    const busy_body = "{\"error\":\"busy — retry shortly\"}\n";
+    const unavailable_body = "{\"error\":\"backend unavailable\"}\n";
+
+    fn takePermit(self: *Server) bool {
+        if (self.enroll_in_flight.fetchAdd(1, .monotonic) < self.enroll_permits.load(.monotonic)) return true;
+        self.givePermit();
+        return false;
+    }
+
+    fn givePermit(self: *Server) void {
+        _ = self.enroll_in_flight.fetchSub(1, .monotonic);
+    }
+
+    /// The statement got no answer, as opposed to a refusal: the connection broke, or the
+    /// server ended it (SQLSTATE class 08 connection, 53 resources, 57 operator
+    /// intervention, which `statement_timeout` belongs to, 40 serialization or deadlock).
+    fn unanswered(conn: *c.PGconn, res: ?*c.PGresult) bool {
+        if (c.PQstatus(conn) != c.CONNECTION_OK) return true;
+        switch (c.PQresultStatus(res)) {
+            c.PGRES_TUPLES_OK, c.PGRES_COMMAND_OK => return false,
+            else => {},
+        }
+        const state = c.PQresultErrorField(res, c.PG_DIAG_SQLSTATE) orelse return true;
+        for ([_][]const u8{ "08", "53", "57", "40" }) |class|
+            if (std.mem.startsWith(u8, std.mem.span(state), class)) return true;
+        return false;
+    }
+
     /// GET /enroll?code=<invite>&user_pubkey=<U...> → {"jwt":"..."}
     ///
     /// The pump-starter, live: the code is a one-time bearer secret from
@@ -493,15 +531,6 @@ pub const Server = struct {
             try http_respond.respond(req, "{\"error\":\"enrollment not configured\"}\n", .{ .status = .not_found, .extra_headers = cors });
             return;
         };
-        // The permit, before any work — and before the PG dial especially. The
-        // slot is released on every exit path via the defer.
-        if (self.enroll_in_flight.fetchAdd(1, .monotonic) >= max_concurrent_enrolls) {
-            _ = self.enroll_in_flight.fetchSub(1, .monotonic);
-            try http_respond.respond(req, "{\"error\":\"busy — retry shortly\"}\n", .{ .status = .service_unavailable, .extra_headers = cors });
-            return;
-        }
-        defer _ = self.enroll_in_flight.fetchSub(1, .monotonic);
-
         const target = req.head.target;
         const code = queryParam(target, "code") orelse "";
         const user_pub = queryParam(target, "user_pubkey") orelse "";
@@ -512,16 +541,13 @@ pub const Server = struct {
             return;
         }
 
-        // One short-lived writer connection per enrollment — a rare, human-paced event.
-        const conn = c.PQconnectdb(ctx.writer_conninfo.ptr) orelse {
-            try http_respond.respond(req, "{\"error\":\"backend unavailable\"}\n", .{ .status = .service_unavailable, .extra_headers = cors });
-            return;
-        };
-        defer c.PQfinish(conn);
-        if (c.PQstatus(conn) != c.CONNECTION_OK) {
-            try http_respond.respond(req, "{\"error\":\"backend unavailable\"}\n", .{ .status = .service_unavailable, .extra_headers = cors });
-            return;
-        }
+        // The permit, before PostgreSQL. Released on every exit path via the defer.
+        if (!self.takePermit()) return http_respond.respond(req, busy_body, .{ .status = .service_unavailable, .extra_headers = cors });
+        defer self.givePermit();
+        const lease = self.writers.acquire(ctx.writer_conninfo) orelse
+            return http_respond.respond(req, unavailable_body, .{ .status = .service_unavailable, .extra_headers = cors });
+        const conn = lease.conn;
+        defer self.writers.release(conn);
 
         var code_buf: [Config.Http.enroll_code_max_len + 8]u8 = undefined;
         const code_z = std.fmt.bufPrintSentinel(&code_buf, "{s}", .{code}, 0) catch unreachable;
@@ -558,6 +584,13 @@ pub const Server = struct {
             ") SELECT principal, tenant_id FROM redeemed";
         const res = c.PQexecParams(conn, redeem_sql, 2, null, &params[0], null, null, 0);
         defer c.PQclear(res);
+        // PostgreSQL went away or ran out of time: not a verdict on the code. 503, which the
+        // libraries retry, where a 403 is final. Not retried here: if the connection died
+        // after the commit, the code is spent, and the retry is told so.
+        if (unanswered(conn, res)) {
+            log.warn("🎟️ enrollment not answered: {s}", .{std.mem.trim(u8, std.mem.span(c.PQerrorMessage(conn)), " \r\n")});
+            return http_respond.respond(req, unavailable_body, .{ .status = .service_unavailable, .extra_headers = cors });
+        }
         if (c.PQresultStatus(res) != c.PGRES_TUPLES_OK or c.PQntuples(res) != 1) {
             log.warn("🎟️ enrollment refused (code invalid, used, or expired — or the principal was revoked, which is for good)", .{});
             try http_respond.respond(req, "{\"error\":\"invalid or used code\"}\n", .{ .status = .forbidden, .extra_headers = cors });
@@ -715,13 +748,6 @@ pub const Server = struct {
             try http_respond.respond(req, "{\"error\":\"enrollment not configured\"}\n", .{ .status = .not_found, .extra_headers = cors });
             return;
         };
-        if (self.enroll_in_flight.fetchAdd(1, .monotonic) >= max_concurrent_enrolls) {
-            _ = self.enroll_in_flight.fetchSub(1, .monotonic);
-            try http_respond.respond(req, "{\"error\":\"busy — retry shortly\"}\n", .{ .status = .service_unavailable, .extra_headers = cors });
-            return;
-        }
-        defer _ = self.enroll_in_flight.fetchSub(1, .monotonic);
-
         const target = req.head.target;
         const user_pub = queryParam(target, "user_pubkey") orelse "";
         const ts_s = queryParam(target, "ts") orelse "";
@@ -757,40 +783,66 @@ pub const Server = struct {
             return bad.respond(req, cors, .unauthorized, "{\"error\":\"bad signature\"}\n");
         }
 
-        const conn = c.PQconnectdb(ctx.writer_conninfo.ptr) orelse return bad.respond(req, cors, .service_unavailable, "{\"error\":\"backend unavailable\"}\n");
-        defer c.PQfinish(conn);
-        if (c.PQstatus(conn) != c.CONNECTION_OK) return bad.respond(req, cors, .service_unavailable, "{\"error\":\"backend unavailable\"}\n");
+        // The permit only now: a request with no valid signature never costs a connection.
+        if (!self.takePermit()) return bad.respond(req, cors, .service_unavailable, busy_body);
+        defer self.givePermit();
+        var lease = self.writers.acquire(ctx.writer_conninfo) orelse return bad.respond(req, cors, .service_unavailable, unavailable_body);
+        defer self.writers.release(lease.conn);
         var pub_buf: [nats.nkeys.public_key_text_len + 1]u8 = undefined;
         const pub_z = std.fmt.bufPrintSentinel(&pub_buf, "{s}", .{user_pub}, 0) catch unreachable;
         const params = [_]?[*:0]const u8{pub_z.ptr};
-        const res = c.PQexecParams(conn, "SELECT principal FROM public.zebridge_principal_keys WHERE user_pubkey = $1 AND revoked_at IS NULL", 1, null, &params[0], null, null, 0);
+        // One row per membership, read live on every renewal and never cached: NATS refuses
+        // only the JWTs issued before a revocation, so one minted from a stale answer
+        // would outlive it.
+        const renew_sql =
+            "SELECT k.principal, k.revoked_at IS NOT NULL, p.principal IS NOT NULL, t.tenant_id::text" ++
+            " FROM public.zebridge_principal_keys k" ++
+            " LEFT JOIN public.zebridge_purges p ON p.principal = k.principal" ++
+            " LEFT JOIN public.zebridge_user_tenants t ON t.principal = k.principal" ++
+            " WHERE k.user_pubkey = $1 ORDER BY t.tenant_id";
+        var res = c.PQexecParams(lease.conn, renew_sql, 1, null, &params[0], null, null, 0);
         defer c.PQclear(res);
-        if (c.PQresultStatus(res) != c.PGRES_TUPLES_OK or c.PQntuples(res) != 1) {
-            // §10kn: a revoked key whose principal's latest revocation asked for a purge
-            // is told so: the library deletes the device's replica and identity. This is
-            // the channel that still reaches a device after a FULL revocation, when NATS
-            // refuses its token and the ban on its verdict channel is out of reach.
-            const pr = c.PQexecParams(conn, "SELECT 1 FROM public.zebridge_principal_keys k JOIN public.zebridge_purges p USING (principal) WHERE k.user_pubkey = $1 AND k.revoked_at IS NOT NULL", 1, null, &params[0], null, null, 0);
-            defer c.PQclear(pr);
-            if (c.PQresultStatus(pr) == c.PGRES_TUPLES_OK and c.PQntuples(pr) == 1) {
-                log.warn("🔁 renewal refused: key revoked — the device is told to purge its local data", .{});
-                return bad.respond(req, cors, .forbidden, "{\"error\":\"key revoked\",\"revoked\":true,\"purge\":true}\n");
+        if (lease.reused and c.PQstatus(lease.conn) != c.CONNECTION_OK) {
+            // The pooled connection had died. Nothing is written, so once more on a new one.
+            if (writer_pool.Pool.dial(ctx.writer_conninfo)) |fresh| {
+                c.PQclear(res);
+                c.PQfinish(lease.conn);
+                lease = .{ .conn = fresh, .reused = false };
+                res = c.PQexecParams(lease.conn, renew_sql, 1, null, &params[0], null, null, 0);
             }
+        }
+        // No answer is not a refusal: a 403 here would tell an enrolled device to ask for a
+        // new invite because PostgreSQL restarted.
+        if (c.PQresultStatus(res) != c.PGRES_TUPLES_OK) {
+            log.warn("🔁 renewal not answered: {s}", .{std.mem.trim(u8, std.mem.span(c.PQerrorMessage(lease.conn)), " \r\n")});
+            return bad.respond(req, cors, .service_unavailable, unavailable_body);
+        }
+        const rows: usize = @intCast(c.PQntuples(res));
+        const revoked = rows > 0 and c.PQgetvalue(res, 0, 1)[0] == 't';
+        // §10kn: a revoked key whose principal's latest revocation asked for a purge
+        // is told so: the library deletes the device's replica and identity. This is
+        // the channel that still reaches a device after a FULL revocation, when NATS
+        // refuses its token and the ban on its verdict channel is out of reach.
+        if (revoked and c.PQgetvalue(res, 0, 2)[0] == 't') {
+            log.warn("🔁 renewal refused: key revoked — the device is told to purge its local data", .{});
+            return bad.respond(req, cors, .forbidden, "{\"error\":\"key revoked\",\"revoked\":true,\"purge\":true}\n");
+        }
+        if (rows == 0 or revoked) {
             log.warn("🔁 renewal refused: key unknown or revoked", .{});
             return bad.respond(req, cors, .forbidden, "{\"error\":\"key unknown or revoked — a new invite is needed\"}\n");
         }
         const principal = std.mem.span(c.PQgetvalue(res, 0, 0));
-        var tenants_arena = std.heap.ArenaAllocator.init(self.allocator);
-        defer tenants_arena.deinit();
-        const tenants = rosterTenants(tenants_arena.allocator(), conn, principal) catch &.{};
-        if (tenants.len == 0) {
+        if (c.PQgetisnull(res, 0, 3) != 0) {
             log.warn("🔁 renewal refused for '{s}': no membership left", .{principal});
             return bad.respond(req, cors, .forbidden, "{\"error\":\"no tenant membership left — a new invite is needed\"}\n");
         }
+        const tenants = try self.allocator.alloc([]const u8, rows);
+        defer self.allocator.free(tenants);
+        for (tenants, 0..) |*t, i| t.* = std.mem.span(c.PQgetvalue(res, @intCast(i), 3));
         const jwt = jwt_mint.mint(self.allocator, ctx.signing_seed, ctx.account_pub, principal, tenants, user_pub, ctx.ttl_seconds, now) catch
             return bad.respond(req, cors, .internal_server_error, "{\"error\":\"mint failed\"}\n");
         defer self.allocator.free(jwt);
-        const body = try self.identityPayload(ctx, conn, jwt, principal);
+        const body = try self.identityPayload(ctx, lease.conn, jwt, principal);
         defer self.allocator.free(body);
         log.info("🔁 renewed '{s}' ({d} membership(s)) — JWT minted for the same key", .{ principal, tenants.len });
         try http_respond.respond(req, body, .{ .status = .ok, .extra_headers = cors });
@@ -1264,4 +1316,115 @@ fn expectStopWakes(bind: []const u8, force_unconnected: bool) !void {
     }
     t.join();
     srv.stop(); // after run returned: no stale stack pointer or closed descriptor
+}
+
+/// A server on its own runtime, which grants `tasks` concurrent tasks and no more.
+const LimitedServer = struct {
+    threaded: std.Io.Threaded,
+    vtable: std.Io.VTable,
+    stop_flag: std.atomic.Value(bool) = .init(false),
+    srv: Server,
+    thread: std.Thread,
+
+    /// Accepts that fail before the first that does not.
+    var failing_accepts: std.atomic.Value(u32) = .init(0);
+    var real_accept: *const fn (?*anyopaque, std.Io.net.Socket.Handle, std.Io.net.Server.AcceptOptions) std.Io.net.Server.AcceptError!std.Io.net.Socket = undefined;
+    fn accept(u: ?*anyopaque, h: std.Io.net.Socket.Handle, o: std.Io.net.Server.AcceptOptions) std.Io.net.Server.AcceptError!std.Io.net.Socket {
+        if (failing_accepts.load(.seq_cst) > 0) {
+            _ = failing_accepts.fetchSub(1, .seq_cst);
+            return error.ProtocolFailure;
+        }
+        return real_accept(u, h, o);
+    }
+
+    fn start(self: *LimitedServer, tasks: usize, failures: u32) !void {
+        self.* = .{ .threaded = .init(std.heap.smp_allocator, .{ .concurrent_limit = .limited(tasks) }), .vtable = undefined, .srv = undefined, .thread = undefined };
+        self.vtable = self.threaded.io().vtable.*;
+        real_accept = self.vtable.netAccept;
+        self.vtable.netAccept = accept;
+        failing_accepts.store(failures, .seq_cst);
+        const io: std.Io = .{ .userdata = self.threaded.io().userdata, .vtable = &self.vtable };
+        self.srv = try Server.init(std.testing.allocator, io, "127.0.0.1", 0, &self.stop_flag, null, null);
+        self.thread = try std.Thread.spawn(.{}, go, .{&self.srv});
+        var waited: usize = 0;
+        while (@atomicLoad(?*std.Io.net.Server, &self.srv.server, .acquire) == null and waited < 200) : (waited += 1) pause(10);
+    }
+
+    fn go(s: *Server) void {
+        s.run() catch {};
+    }
+
+    fn finish(self: *LimitedServer) void {
+        self.srv.stop();
+        self.thread.join();
+        self.threaded.deinit();
+    }
+
+    fn pause(ms: i64) void {
+        std.Io.sleep(std.testing.io, .fromMilliseconds(ms), .awake) catch {};
+    }
+
+    fn connect(self: *LimitedServer) !std.Io.net.Stream {
+        const listener = @atomicLoad(?*std.Io.net.Server, &self.srv.server, .acquire) orelse return error.NotListening;
+        var address = listener.socket.address;
+        return address.connect(std.testing.io, .{ .mode = .stream });
+    }
+
+    /// Whether the peer closed `stream`, or answered it, within `ms`.
+    fn readableWithin(stream: std.Io.net.Stream, ms: i32) !bool {
+        var pfd = [_]std.posix.pollfd{.{ .fd = stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+        return try std.posix.poll(&pfd, ms) > 0;
+    }
+
+    fn healthy(self: *LimitedServer) !bool {
+        const stream = try self.connect();
+        defer stream.close(std.testing.io);
+        var buf: [256]u8 = undefined;
+        var w = stream.writer(std.testing.io, &buf);
+        try w.interface.writeAll("GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+        try w.interface.flush();
+        if (!try readableWithin(stream, 2000)) return false;
+        var head: [64]u8 = undefined;
+        const n = try std.posix.read(stream.socket.handle, &head);
+        return std.mem.startsWith(u8, head[0..n], "HTTP/1.1 200");
+    }
+};
+
+test "no thread for a connection closes it, and the accept loop goes on" {
+    // Regression: it was served inline on the accept loop, where one silent client held
+    // every later one. Two tasks: one connection and its watchdog.
+    var ls: LimitedServer = undefined;
+    try ls.start(2, 0);
+    defer ls.finish();
+    const silent = try ls.connect();
+    defer silent.close(std.testing.io);
+    LimitedServer.pause(200);
+    const refused = try ls.connect();
+    defer refused.close(std.testing.io);
+    // Well under receive_timeout_ns: closed for want of a thread, not timed out.
+    try std.testing.expect(try LimitedServer.readableWithin(refused, 1000));
+    try std.testing.expect(!try LimitedServer.readableWithin(silent, 0));
+    // The watchdog then ends the silent one, and its slot and tasks serve the next.
+    try std.testing.expect(try LimitedServer.readableWithin(silent, 5000));
+    LimitedServer.pause(200);
+    try std.testing.expectEqual(@as(u32, 0), ls.srv.open_conns.load(.monotonic));
+    try std.testing.expect(try ls.healthy());
+}
+
+test "no thread for the watchdog closes the connection instead of keeping it for good" {
+    var ls: LimitedServer = undefined;
+    try ls.start(1, 0);
+    defer ls.finish();
+    const silent = try ls.connect();
+    defer silent.close(std.testing.io);
+    try std.testing.expect(try LimitedServer.readableWithin(silent, 1000));
+    LimitedServer.pause(200);
+    try std.testing.expectEqual(@as(u32, 0), ls.srv.open_conns.load(.monotonic));
+}
+
+test "an accept that fails does not end the server" {
+    var ls: LimitedServer = undefined;
+    try ls.start(8, 3);
+    defer ls.finish();
+    try std.testing.expect(try ls.healthy());
 }

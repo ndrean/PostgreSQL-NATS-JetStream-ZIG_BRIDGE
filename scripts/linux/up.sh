@@ -69,7 +69,7 @@ as_pg() { if [ -n "$PG_OS_USER" ]; then runuser -u "$PG_OS_USER" -- "$@"; else "
 # The flags of scripts/dev/compose.yml (and scripts/native/up.sh). max_slot_wal_keep_size is NOT here: a
 # command-line setting beats ALTER SYSTEM, and slot_loss.py lowers it live.
 PG_OPTS="-p $PGPORT -c listen_addresses=127.0.0.1 -c unix_socket_directories=/tmp -c wal_level=logical -c max_replication_slots=10 \
--c max_wal_senders=10 -c wal_sender_timeout=300s -c logical_decoding_work_mem=256MB -c wal_buffers=64MB -c commit_delay=1000 \
+-c max_wal_senders=10 -c max_connections=200 -c wal_sender_timeout=300s -c logical_decoding_work_mem=256MB -c wal_buffers=64MB -c commit_delay=1000 \
 -c commit_siblings=5 -c shared_buffers=${ZB_PG_SHARED_BUFFERS:-512MB} -c max_wal_size=2GB"
 # compose.yml says wal_compression=zstd, which needs a server built with zstd: `on` is accepted by every build
 PG_OPTS="$PG_OPTS -c wal_compression=on"

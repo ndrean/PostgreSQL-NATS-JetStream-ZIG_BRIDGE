@@ -30,7 +30,7 @@ pub const Postgres = struct {
 /// NATS JetStream configuration
 pub const Nats = struct {
     /// §10cs: the most mutation listener lanes ZB_INGRESS_LANES may ask for. The init
-    /// template's writer CONNECTION LIMIT (20) is sized for this many, plus the sweeper,
+    /// template's writer CONNECTION LIMIT (45) is sized for this many, plus the sweeper,
     /// the enrollment permits and a margin.
     pub const max_ingress_lanes: u32 = 8;
     pub const default_host = "127.0.0.1";
@@ -326,17 +326,23 @@ pub const Http = struct {
 
     /// Maximum connections being served at once.
     ///
-    /// One scraper plus a human is two. Sixteen leaves room for a second scraper, a
-    /// dashboard and a handful of stragglers still winding down, while bounding what an
-    /// abusive client can allocate. Past this, connections are accepted and closed
-    /// immediately rather than queued — a scraper retries in 10s, and refusing fast beats
-    /// a queue nobody drains.
-    pub const max_connections: u32 = 16;
+    /// Every enrollment permit twice, plus sixteen. Twice, because a connection whose answer is
+    /// sent still counts while it winds down, and a proxy with a queue opens the next one at
+    /// once: with only sixteen spare, 3 of 1000 queued renewals were closed here (measured).
+    /// Sixteen for a scraper or two, a dashboard and the proxy's health check. Past this,
+    /// connections are accepted and closed immediately rather than queued: the queue is the
+    /// proxy's (`maxconn` in the HAProxy configurations, whose servers add up to less than this).
+    pub const max_connections: u32 = 2 * max_concurrent_enrolls + 16;
 
-    /// Concurrent /enroll requests (each dials a PG writer connection). Must FIT
-    /// the writer role's CONNECTION LIMIT alongside the mutation listener and the
-    /// sweeper — preflight's budget introspection warns when it does not.
-    pub const max_concurrent_enrolls: u32 = 4;
+    /// Concurrent /enroll and /renew requests, each on one writer connection of the pool
+    /// (writer_pool.zig). Must FIT the writer role's CONNECTION LIMIT alongside the mutation
+    /// listener and the sweeper: preflight reads the live limit, and the bridge serves
+    /// fewer at once (`writer_pool.permitsFor`) when it does not.
+    pub const max_concurrent_enrolls: u32 = 32;
+
+    /// The writer role's CONNECTION LIMIT in init.write.template.sql: the most lanes (8), the
+    /// sweeper, the enrollment permits, and a margin.
+    pub const pg_writer_connection_limit: u32 = 45;
 
     /// The writer role's slots that are neither enrollment's nor the ingress lanes' to
     /// spend: the sweeper's reserved one (an external cron job — transient, but its slot
@@ -362,6 +368,18 @@ pub const Http = struct {
     /// cost an enroll permit for seconds, not forever — the permits are the
     /// flood bound, so nothing may park in one.
     pub const enroll_pg_connect_timeout_seconds: u32 = 3;
+    /// The same bound for what follows the dial. The server ends a statement that runs (or
+    /// waits on a lock) longer; `tcp_user_timeout` ends a connection whose peer vanished
+    /// (Linux: libpq ignores it elsewhere, and the keepalives remain).
+    pub const enroll_pg_statement_timeout_ms: u32 = 5000;
+    pub const enroll_pg_tcp_user_timeout_ms: u32 = 5000;
+    /// A pooled connection unused this long is closed. Shorter than the idle timeouts of the
+    /// NATs and load balancers on the way to a managed PostgreSQL (minutes).
+    pub const enroll_pg_idle_seconds: i64 = 60;
+
+    /// Pause after an `accept` that failed: descriptors run out for longer than one
+    /// iteration, and the pending connection makes the next `accept` fail at once.
+    pub const accept_retry_ms: i64 = 100;
 
     /// HTTP server bind address, overridable with `BRIDGE_BIND`.
     ///

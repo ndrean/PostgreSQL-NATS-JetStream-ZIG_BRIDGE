@@ -155,6 +155,7 @@ on the way out, but they will disrupt anything live meanwhile.
 | `invalidate.py`                     | bridge | the caches that must notice DDL: KV schema, relation cache, refusal registry, write-path catalog cache                                                                                                                                        |
 | `keys.py [table]`                   | client | a database-allocated primary key is refused on the write path (`DbAllocatedKey`), never a later collision                                                                                                                                     |
 | `connbudget.py`                     | bridge | role connection limits exist and bite; `/enroll` bursts answer while `/metrics` still serves                                                                                                                                                  |
+| `enroll_pool.py` | none | `/enroll` and `/renew` on pooled writer connections: reuse, a burst of 32, killed connections, idle close; revocation, purge and membership read live; a PostgreSQL that does not answer is a 503, not a refusal; fewer permits under a writer limit of 20 |
 | `sweeper.py`                        | bridge | the tombstone GC boundary: tombstones either side of `GC_THRESHOLD_MS`, exactly the right ones reaped. Runs the sidecar SCOPED (`SWEEP_ONLY_TABLES`) on a throwaway fixture it `zebridge_enable`s and drops — never a real table's tombstones |
 
 ### owns (each starts its own bridge)
