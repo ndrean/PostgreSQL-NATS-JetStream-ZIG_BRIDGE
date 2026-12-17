@@ -8845,7 +8845,11 @@ test "grammar: a missing key fails naming its path, never a silent default" {
 // ─── conversions ────────────────────────────────────────────────────────────
 
 fn transportConsumerConfig() @import("nats").ConsumerConfig {
-    return .{ .ack_policy = .explicit, .max_ack_pending = 512 };
+    // mem_storage: the position is the client's (D1), so the consumer's state is worth nothing
+    // on disk, yet on a file stream the server rewrites it per device as it acknowledges: half
+    // of NATS's CPU at 5,000 devices, and seconds of delay (OPERATIONS "Consumers per stream").
+    // A NATS restart forgets the consumer; the next fetch answers NoResponders and the tail reopens.
+    return .{ .ack_policy = .explicit, .max_ack_pending = 512, .mem_storage = true };
 }
 
 fn contains(list: []const []const u8, s: []const u8) bool {

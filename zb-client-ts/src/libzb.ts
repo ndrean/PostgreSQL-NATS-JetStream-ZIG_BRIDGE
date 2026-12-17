@@ -5688,6 +5688,9 @@ export class ZeBridge {
           ...(filters.length === 1 ? { filter_subject: filters[0] } : {}),
           ...(filters.length > 1 ? { filter_subjects: filters } : {}),
           inactive_threshold: TAIL_INACTIVE_NS,
+          // In memory: the position is this client's, and on a file stream the server rewrites
+          // a state file per device as it acknowledges (OPERATIONS "Consumers per stream").
+          mem_storage: true,
         });
         const consumer = await js.consumers.get(streamName, ci.name);
         const setupMs = Math.round(performance.now() - setupStart);
@@ -5754,6 +5757,7 @@ export class ZeBridge {
                 ...(filters2.length === 1 ? { filter_subject: filters2[0] } : {}),
                 ...(filters2.length > 1 ? { filter_subjects: filters2 } : {}),
                 inactive_threshold: TAIL_INACTIVE_NS,
+                mem_storage: true,
               });
               curName = ci2.name;
               const consumer2 = await js.consumers.get(streamName, ci2.name);
