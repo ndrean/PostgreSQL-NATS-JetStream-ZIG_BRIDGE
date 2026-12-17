@@ -47,7 +47,7 @@
   ansible.builtin.replace:
     path: /etc/zebridge/nats-server.conf
     regexp: '^(  store_dir: .*)$'
-    replace: "\\1\n  limits {\n    default_max_consumers: 5000\n  }"
+    replace: "\\1\n  limits {\n    default_max_consumers: 20000\n  }"
     validate: nats-server -t -c %s
   when: nats_conf is not search('default_max_consumers')
   notify: Restart nats

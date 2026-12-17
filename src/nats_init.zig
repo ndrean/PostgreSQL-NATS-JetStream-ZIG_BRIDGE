@@ -796,7 +796,7 @@ fn runDev(
         \\  # for two minutes. nats-server 2.15+ would cap it at 1000. The cap stays, against
         \\  # a consumer leak; raise it as the fleet grows (about 1 MB of server memory each).
         \\  limits {{
-        \\    default_max_consumers: 5000
+        \\    default_max_consumers: 20000
         \\  }}
         \\{s}}}
         \\
@@ -1014,7 +1014,7 @@ fn runOperator(
         \\  # for two minutes. nats-server 2.15+ would cap it at 1000. The cap stays, against
         \\  # a consumer leak; raise it as the fleet grows (about 1 MB of server memory each).
         \\  limits {{
-        \\    default_max_consumers: 5000
+        \\    default_max_consumers: 20000
         \\  }}
         \\{s}}}
         \\

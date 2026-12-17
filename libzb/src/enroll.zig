@@ -124,6 +124,15 @@ pub fn newUserKeys(out: *UserKeys) !void {
     out.public = skp.publicKeyText(&out.pub_buf);
 }
 
+/// The bridge at its enrollment permits, or the proxy before it under a spike: nothing was
+/// decided, so trying again is safe.
+fn busy(status: std.http.Status) bool {
+    return switch (status) {
+        .service_unavailable, .too_many_requests, .bad_gateway, .gateway_timeout => true,
+        else => false,
+    };
+}
+
 /// Redeem `code` at `bridge_url`: a new identity, not yet saved.
 pub fn enroll(a: std.mem.Allocator, bridge_url: []const u8, code: []const u8, ca_file: ?[]const u8) !Identity {
     for (code) |ch| if (!(std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.' or ch == '~'))
@@ -166,9 +175,7 @@ pub fn enroll(a: std.mem.Allocator, bridge_url: []const u8, code: []const u8, ca
             }
             return fail("enroll: {s} unreachable ({s})", .{ base, @errorName(err) });
         };
-        const busy = r.status == .service_unavailable or r.status == .too_many_requests or
-            r.status == .bad_gateway or r.status == .gateway_timeout;
-        if (busy and attempt < T.first_connect_attempts) {
+        if (busy(r.status) and attempt < T.first_connect_attempts) {
             T.backoff(io, attempt);
             continue;
         }
@@ -179,8 +186,8 @@ pub fn enroll(a: std.mem.Allocator, bridge_url: []const u8, code: []const u8, ca
         const why = std.mem.trim(u8, text, " \r\n");
         return switch (res.status) {
             .not_found => fail("enroll: {s} has enrollment off (404) — the bridge needs ZB_SIGNING_SEED and ZB_ACCOUNT_PUB", .{base}),
-            .forbidden, .unauthorized => fail("enroll: refused ({d}): the code is invalid, used or expired, or the principal was revoked", .{@intFromEnum(res.status)}),
-            else => fail("enroll: {s} answered {d}: {s}", .{ base, @intFromEnum(res.status), why[0..@min(why.len, 200)] }),
+            .forbidden, .unauthorized => fail("enroll: refused ({d}): the code is invalid, used or expired, or the principal was revoked", .{@backingInt(res.status)}),
+            else => fail("enroll: {s} answered {d}: {s}", .{ base, @backingInt(res.status), why[0..@min(why.len, 200)] }),
         };
     }
 
@@ -341,7 +348,10 @@ fn section(text: []const u8, begin: []const u8, end: []const u8) ?[]const u8 {
 /// the identity's seed, `GET <bridge>/renew`, and rebuild the identity from the answer
 /// (the NATS URLs, grammar hash and memberships come back current). `server_now` is the
 /// caller's best estimate of the bridge's time: the stamp.
-pub fn renew(a: std.mem.Allocator, id: Identity, server_now: i64, ca_file: ?[]const u8) !Identity {
+/// `patient`: retry a busy bridge as `enroll` does. For a connect that has no usable JWT
+/// without this renewal; a running client tries again in a minute, and must not hold its
+/// poll thread meanwhile.
+pub fn renew(a: std.mem.Allocator, id: Identity, server_now: i64, ca_file: ?[]const u8, patient: bool) !Identity {
     if (id.bridge_url.len == 0) return fail("renew: the identity names no bridge", .{});
     if (builtin.os.tag == .ios and ca_file == null and std.ascii.startsWithIgnoreCase(id.bridge_url, "https://"))
         return fail("renew: https on iOS needs trusted roots, and libzb cannot read the system's — pass `caFile`", .{});
@@ -360,9 +370,14 @@ pub fn renew(a: std.mem.Allocator, id: Identity, server_now: i64, ca_file: ?[]co
     defer body.deinit();
     // Stamped in the bridge's time. If the estimate is off, the bridge refuses the stamp
     // and says its time: one more try with it.
-    var ts = server_now;
+    const T = @import("transport.zig").Transport;
+    var base = server_now;
+    var base_at = steadyMillis();
+    var restamped = false;
+    var attempt: u5 = 0;
     var res: std.http.Client.FetchResult = undefined;
-    for (0..2) |attempt| {
+    while (true) {
+        const ts = base + @divTrunc(steadyMillis() - base_at, 1000); // the waits below count
         var msg_buf: [128]u8 = undefined;
         const msg = std.fmt.bufPrint(&msg_buf, "zebridge-renew:{s}:{d}", .{ public, ts }) catch unreachable;
         const sig = skp.sign(msg) catch return fail("renew: signing failed", .{});
@@ -373,10 +388,25 @@ pub fn renew(a: std.mem.Allocator, id: Identity, server_now: i64, ca_file: ?[]co
         body.clearRetainingCapacity();
         // keep_alive off: the bridge closes after each answer, and the retry must not
         // pick that closed connection back out of the pool.
-        res = client.fetch(.{ .location = .{ .url = url }, .response_writer = &body.writer, .keep_alive = false }) catch |err|
+        const again = patient and attempt < T.first_connect_attempts;
+        res = client.fetch(.{ .location = .{ .url = url }, .response_writer = &body.writer, .keep_alive = false }) catch |err| {
+            // HttpConnectionClosing: refused over the bridge's connection cap, as in `enroll`.
+            if (again and (err == error.HttpConnectionClosing or T.transientConnectError(err))) {
+                T.backoff(client.io, attempt);
+                attempt += 1;
+                continue;
+            }
             return fail("renew: {s} unreachable ({s})", .{ id.bridge_url, @errorName(err) });
-        if (attempt > 0 or res.status != .unauthorized) break;
-        ts = serverTimeIn(a, body.written()) orelse break;
+        };
+        if (again and busy(res.status)) {
+            T.backoff(client.io, attempt);
+            attempt += 1;
+            continue;
+        }
+        if (restamped or res.status != .unauthorized) break;
+        base = serverTimeIn(a, body.written()) orelse break;
+        base_at = steadyMillis();
+        restamped = true;
     }
     const text = body.written();
     last_purge = false;
@@ -394,7 +424,7 @@ pub fn renew(a: std.mem.Allocator, id: Identity, server_now: i64, ca_file: ?[]co
         return switch (res.status) {
             .forbidden => fail("renew: refused — the key is revoked or no membership is left: a new invite is needed", .{}),
             .unauthorized => fail("renew: refused ({s})", .{why[0..@min(why.len, 160)]}),
-            else => fail("renew: {s} answered {d}: {s}", .{ id.bridge_url, @intFromEnum(res.status), why[0..@min(why.len, 160)] }),
+            else => fail("renew: {s} answered {d}: {s}", .{ id.bridge_url, @backingInt(res.status), why[0..@min(why.len, 160)] }),
         };
     }
     const parsed = std.json.parseFromSlice(Value, a, text, .{}) catch return fail("renew: the bridge's answer is not JSON", .{});
@@ -644,7 +674,7 @@ test "an identity survives save and load, and the file is private" {
     try std.testing.expect(back.js_domain == null);
     try std.testing.expectEqual(@as(i64, -3600), back.clock_offset);
     const st = try std.Io.Dir.cwd().statFile(std.testing.io, path, .{});
-    try std.testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(@intFromEnum(st.permissions))) & 0o777);
+    try std.testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(@backingInt(st.permissions))) & 0o777);
     try std.testing.expect((try load(a, "zbz-no-such-identity.json")) == null);
 }
 
@@ -674,6 +704,63 @@ test "a code outside the safe alphabet is refused before any request" {
 test "a caFile that cannot be read is named, before any request" {
     try std.testing.expectError(error.EnrollFailed, enroll(std.testing.allocator, "http://127.0.0.1:1", "fl-0123456789abcdef", "/no/such/roots.pem"));
     try std.testing.expect(std.mem.find(u8, last_failure.?, "caFile /no/such/roots.pem") != null);
+}
+
+/// Answers each connection with the next status of `script` (the last one repeats).
+const ScriptedBridge = struct {
+    script: []const []const u8,
+    calls: std.atomic.Value(usize) = .init(0),
+    server: std.Io.net.Server,
+
+    fn serve(self: *ScriptedBridge, io: std.Io) void {
+        while (true) {
+            const stream = self.server.accept(io) catch return;
+            defer stream.close(io);
+            var in: [2048]u8 = undefined;
+            const n = std.posix.read(stream.socket.handle, &in) catch 0;
+            if (std.mem.startsWith(u8, in[0..n], "GET /stop")) return;
+            const i = self.calls.fetchAdd(1, .seq_cst);
+            var buf: [256]u8 = undefined;
+            var w = stream.writer(io, &buf);
+            w.interface.print("HTTP/1.1 {s}\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{{}}", .{self.script[@min(i, self.script.len - 1)]}) catch return;
+            w.interface.flush() catch return;
+        }
+    }
+
+    /// How many requests one renewal makes against `script`; every script here ends in a refusal.
+    fn callsFor(script: []const []const u8, patient: bool) !usize {
+        const a = std.testing.allocator;
+        const io = std.testing.io;
+        const any = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        var self: ScriptedBridge = .{ .script = script, .server = try any.listen(io, .{}) };
+        defer self.server.deinit(io);
+        const port = self.server.socket.address.ip4.port;
+        const t = try std.Thread.spawn(.{}, serve, .{ &self, io });
+        var keys: UserKeys = .{};
+        defer keys.wipe();
+        try newUserKeys(&keys);
+        const creds = try credsText(a, "x.y.z", keys.seed);
+        defer a.free(creds);
+        var url_buf: [64]u8 = undefined;
+        const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}", .{port});
+        var principal = "p".*;
+        const got = renew(a, .{ .bridge_url = url, .principal = &principal, .creds = creds }, 1000, null, patient);
+        var address = self.server.socket.address;
+        const stop = try address.connect(io, .{ .mode = .stream });
+        _ = std.c.write(stop.socket.handle, "GET /stop", 9);
+        t.join();
+        stop.close(io);
+        try std.testing.expectError(error.EnrollFailed, got);
+        return self.calls.load(.seq_cst);
+    }
+};
+
+test "renew: a connect without a usable JWT retries a busy bridge, a running client does not" {
+    const busy_then_no = [_][]const u8{ "503 Service Unavailable", "429 Too Many Requests", "403 Forbidden" };
+    try std.testing.expectEqual(@as(usize, 3), try ScriptedBridge.callsFor(&busy_then_no, true));
+    try std.testing.expectEqual(@as(usize, 1), try ScriptedBridge.callsFor(&busy_then_no, false));
+    // A refusal is final, patient or not.
+    try std.testing.expectEqual(@as(usize, 1), try ScriptedBridge.callsFor(&.{"403 Forbidden"}, true));
 }
 
 test "renewDue: a quarter of the life left is the line" {

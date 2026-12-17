@@ -598,23 +598,34 @@ export function identityUsable(text: string, natsUrl: string | undefined, overWe
 /// §10jt: a new JWT for the SAME key, no invite — sign `zebridge-renew:<pub>:<ts>` with the
 /// identity's seed, `GET <bridge>/renew`, and rebuild the identity (NATS URLs, grammar
 /// hash and memberships come back current). libzb's `renew`, the same wire.
-export async function renewAt(id: EnrolledIdentity, transport: Transport = natsTransport): Promise<EnrolledIdentity> {
+/// `patient`: retry a busy bridge as enrollAt does. For a connect that has no usable JWT
+/// without this renewal; a running client's timer tries again in a minute anyway.
+export async function renewAt(id: EnrolledIdentity, transport: Transport = natsTransport, patient = false): Promise<EnrolledIdentity> {
   const seed = /-----BEGIN USER NKEY SEED-----\s*([^\s]+)\s*------END USER NKEY SEED------/.exec(id.creds)?.[1];
   if (!seed) throw new Error('renew: the identity\'s creds hold no seed');
   // Stamped in the bridge's time. If the device's clock moved since the offset was taken,
   // the bridge refuses the stamp and says its time: one more try with it.
   let offset = id.clock_offset ?? 0;
   let res!: Response;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  let restamped = false;
+  for (let attempt = 0; ;) {
+    const last = !patient || attempt >= ENROLL_ATTEMPTS - 1;
     const ts = localNow() + offset;
     const { publicKey, signature } = transport.nkeySign(seed, new TextEncoder().encode(`zebridge-renew:${publicKeyOf(seed, transport)}:${ts}`));
     const sig = btoa(String.fromCharCode(...signature)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
     try {
       res = await fetch(`${id.bridge_url}/renew?user_pubkey=${publicKey}&ts=${ts}&sig=${sig}`);
     } catch (e) {
-      throw new Error(`renew: ${id.bridge_url} unreachable (${(e as Error).message})`);
+      if (last) throw new Error(`renew: ${id.bridge_url} unreachable (${(e as Error).message})`);
+      await enrollBackoff(attempt++);
+      continue;
     }
-    if (attempt > 0 || res.status !== 401) break;
+    if (ENROLL_BUSY.has(res.status) && !last) {
+      await enrollBackoff(attempt++);
+      continue;
+    }
+    if (restamped || res.status !== 401) break;
+    restamped = true;
     const body = await res.clone().json().catch(() => ({})) as { server_time?: number };
     if (typeof body.server_time !== 'number') break;
     offset = body.server_time - localNow();
@@ -918,14 +929,14 @@ export class ZeBridge {
   /// Renew when due in the bridge's time, or now (`force`): NATS refused the JWT, so the
   /// device's estimate of the bridge's time may be wrong, and a renewal corrects it.
   private renewing?: Promise<'renewed' | 'skipped' | 'failed' | 'purged'>;
-  private renewNow(force: boolean) {
-    return this.renewing ??= this.renewIdentity(force).finally(() => { this.renewing = undefined; });
+  private renewNow(force: boolean, patient = false) {
+    return this.renewing ??= this.renewIdentity(force, patient).finally(() => { this.renewing = undefined; });
   }
-  private async renewIdentity(force: boolean): Promise<'renewed' | 'skipped' | 'failed' | 'purged'> {
+  private async renewIdentity(force: boolean, patient: boolean): Promise<'renewed' | 'skipped' | 'failed' | 'purged'> {
     const id = this.identityNow;
     if (!id || (!force && !renewDue(id.creds, serverNow(id)))) return 'skipped';
     try {
-      const fresh = await renewAt(id, this.transport);
+      const fresh = await renewAt(id, this.transport, patient);
       this.identityNow = fresh;
       this.config.creds = fresh.creds;
       if (this.identityKey) await this.platform.identity?.save(this.identityKey, JSON.stringify(fresh));
@@ -969,7 +980,7 @@ export class ZeBridge {
         // failure is a warning (the JWT still works); after it, it is the connect's error.
         if (renewDue(id.creds, serverNow(id))) {
           try {
-            id = await renewAt(id, this.transport);
+            id = await renewAt(id, this.transport, (jwtTimes(id.creds)?.exp ?? 0) <= serverNow(id));
             if (store) await store.save(key, JSON.stringify(id));
             this.appendLog('SYS', `Renewed '${id.principal}' at ${id.bridge_url}`, 'INFO');
           } catch (e) {
@@ -1494,7 +1505,7 @@ export class ZeBridge {
         // NATS refused the JWT: renew it once whatever the clock says, and dial again
         // (the authenticator reads the renewed creds).
         if (!/authorization violation|authentication expired/i.test(String((e as Error)?.message ?? e))) throw e;
-        const r = await this.renewNow(true);
+        const r = await this.renewNow(true, true);
         if (r === 'purged') throw new RevokedPurge();
         if (r !== 'renewed') throw e;
         this.nc = await dial(opts);
@@ -5677,6 +5688,9 @@ export class ZeBridge {
           ...(filters.length === 1 ? { filter_subject: filters[0] } : {}),
           ...(filters.length > 1 ? { filter_subjects: filters } : {}),
           inactive_threshold: TAIL_INACTIVE_NS,
+          // In memory: the position is this client's, and on a file stream the server rewrites
+          // a state file per device as it acknowledges (OPERATIONS "Consumers per stream").
+          mem_storage: true,
         });
         const consumer = await js.consumers.get(streamName, ci.name);
         const setupMs = Math.round(performance.now() - setupStart);
@@ -5743,6 +5757,7 @@ export class ZeBridge {
                 ...(filters2.length === 1 ? { filter_subject: filters2[0] } : {}),
                 ...(filters2.length > 1 ? { filter_subjects: filters2 } : {}),
                 inactive_threshold: TAIL_INACTIVE_NS,
+                mem_storage: true,
               });
               curName = ci2.name;
               const consumer2 = await js.consumers.get(streamName, ci2.name);

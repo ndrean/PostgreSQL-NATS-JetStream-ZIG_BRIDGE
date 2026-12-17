@@ -29,7 +29,7 @@ services:
       # The compose network only: no port is published, so trust stands in for a
       # superuser password that would otherwise have to live in this file.
       POSTGRES_HOST_AUTH_METHOD: trust
-    command: ["postgres", "-c", "wal_level=logical", "-c", "max_slot_wal_keep_size=2GB"]
+    command: ["postgres", "-c", "wal_level=logical", "-c", "max_connections=200", "-c", "max_slot_wal_keep_size=2GB"]
     volumes:
       - pg-data:/var/lib/postgresql
     healthcheck:

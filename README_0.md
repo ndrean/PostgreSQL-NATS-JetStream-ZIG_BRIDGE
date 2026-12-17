@@ -1537,7 +1537,7 @@ Clients never read PostgreSQL. The bridge reads the WAL and builds each table's 
 
 One bridge publishes over 100k rows/s. To split the work, give a second bridge its own publication, slot and tables: a table belongs to one publication, so the unit you split by is a set of tables, not a set of tenants. Two bridges on one database and one NATS pass `scripts/scenarios/multi_bridge.py` for correctness. What two bridges carry together has not been measured, and one bridge is the setup we recommend ([Running the Bridge](DEPLOYMENT.md#running-the-bridge)).
 
-The bridge's HTTP side (`/enroll`, `/renew`) serves 16 connections and 4 enrollments at once, and answers the rest "busy". The library retries a busy answer, so a wave of first starts is slower, not refused: 20 devices of a new tenant starting at once all got through.
+The bridge's HTTP side (`/enroll`, `/renew`) serves 80 connections and 32 enrollments or renewals at once, and answers the rest "busy". The library retries a busy answer, so a wave of first starts is slower, not refused: 20 devices of a new tenant starting at once all got through.
 
 ### NATS: the clients' server
 
@@ -1552,7 +1552,7 @@ NATS carries every client: their connections, TLS, and their consumers on every 
 
 The bridge stayed near idle throughout. NATS used about 1 MB of memory per client, so memory caps this server near 1,500 clients.
 
-- **Consumers**: count about two per connected device on each stream, `CDC_PUBLIC` holding them for every tenant. The conf caps a stream at 5,000 ([NATS streams and buckets](OPERATIONS.md#nats-streams-and-buckets)).
+- **Consumers**: count about two per connected device on each stream, `CDC_PUBLIC` holding them for every tenant. The conf caps a stream at 20,000 ([NATS streams and buckets](OPERATIONS.md#nats-streams-and-buckets)).
 - **A bigger server** first: one NATS server is the setup we run.
 - **Leaf nodes**: devices connect to a leaf near them, which takes their connections and TLS off the hub; a seeding leaf also serves their seeds from mirrors of the hub's snapshots. The streams stay on the hub. With 500 devices starting at once, the hub's NATS used 53 CPU-seconds alone, 16 behind two forwarding leaves, 10 behind two seeding leaves ([LEAF_NODES](LEAF_NODES.md)).
 - **A NATS cluster**: not tested with ZeBridge.

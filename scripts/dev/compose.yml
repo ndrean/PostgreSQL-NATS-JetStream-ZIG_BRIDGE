@@ -44,6 +44,8 @@ services:
       - -c
       - max_wal_senders=10
       - -c
+      - max_connections=200   # the bridge's roles may take 55 (OPERATIONS, the connection budget)
+      - -c
       - wal_sender_timeout=300s
       - -c
       - logical_decoding_work_mem=256MB

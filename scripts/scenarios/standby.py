@@ -100,7 +100,8 @@ def start_standby(datadir: str, log: str) -> bool:
                     "-R", "-C", "-S", PHYS_SLOT, "-X", "stream", "-c", "fast"], check=True, capture_output=True)
     # wal_level comes from the primary's command line in dev, not from a file the copy takes.
     # Distribution defaults may put sockets in /var/run/postgresql, which an ordinary test user cannot write.
-    opts = (f"-p {SB_PORT} -c unix_socket_directories=/tmp -c wal_level=logical "
+    # max_connections: the same, and a standby refuses to start with fewer than its primary.
+    opts = (f"-p {SB_PORT} -c unix_socket_directories=/tmp -c wal_level=logical -c max_connections=200 "
             "-c hot_standby=on -c hot_standby_feedback=on -c archive_mode=off")
     started = subprocess.run([pgtool("pg_ctl"), "-D", datadir, "-o", opts, "-l", log, "-w", "start"], capture_output=True, text=True)
     if started.returncode != 0:

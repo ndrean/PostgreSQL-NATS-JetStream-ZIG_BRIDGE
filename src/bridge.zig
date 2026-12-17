@@ -886,10 +886,13 @@ pub fn main(init: std.process.Init) !void {
     if (init.minimal.environ.getPosix("ZB_SIGNING_SEED")) |seed| {
         if (init.minimal.environ.getPosix("ZB_ACCOUNT_PUB")) |acct| {
             if (runtime_config.pg_writer_url) |wurl| {
-                // connect_timeout: a hung PG must cost an enroll permit for
-                // seconds, not forever — the permits are the flood bound.
-                const sep: []const u8 = if (std.mem.findScalar(u8, wurl, '?') != null) "&" else "?";
-                enroll_conninfo = try std.fmt.allocPrintSentinel(allocator, "{s}{s}connect_timeout={d}", .{ wurl, sep, Config.Http.enroll_pg_connect_timeout_seconds }, 0);
+                // connect_timeout, tcp_user_timeout: a hung PG must cost an enroll permit for
+                // seconds, not forever — the permits are the flood bound. The keepalives
+                // because these connections are kept open (writer_pool.zig).
+                const base = try (pg_conn.PgConf{ .url = wurl }).connInfo(allocator, false);
+                defer allocator.free(base);
+                const sep: []const u8 = if (std.mem.findScalar(u8, base, '?') != null) "&" else "?";
+                enroll_conninfo = try std.fmt.allocPrintSentinel(allocator, "{s}{s}connect_timeout={d}&tcp_user_timeout={d}", .{ base, sep, Config.Http.enroll_pg_connect_timeout_seconds, Config.Http.enroll_pg_tcp_user_timeout_ms }, 0);
                 http_srv.enroll = .{
                     .writer_conninfo = enroll_conninfo.?,
                     .signing_seed = seed,
@@ -1158,7 +1161,7 @@ pub fn main(init: std.process.Init) !void {
     // and under STRICT_TABLES it returns an error — bailing out after the worker threads
     // start would unwind into `defer join()` on threads nobody signalled, hanging the
     // process instead of exiting it.
-    _ = preflight.run(
+    const preflight_summary = preflight.run(
         allocator,
         &pg_config,
         parsed_args.publication_name,
@@ -1186,6 +1189,7 @@ pub fn main(init: std.process.Init) !void {
             break :blk preflight.Summary{};
         },
     };
+    if (preflight_summary.enroll_permits) |n| http_srv.enroll_permits.store(n, .monotonic);
 
     // === Start thread: WAL lag monitor
     const wal_monitor_config = wal_monitor.WalConfig{
@@ -3263,4 +3267,5 @@ test {
     _ = @import("type_registry.zig");
     _ = @import("utils.zig");
     _ = @import("writable_tables.zig");
+    _ = @import("writer_pool.zig");
 }

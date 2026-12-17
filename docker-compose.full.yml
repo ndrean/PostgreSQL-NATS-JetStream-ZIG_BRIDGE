@@ -27,6 +27,8 @@ services:
       - "-c"
       - "max_wal_senders=5"
       - "-c"
+      - "max_connections=200"
+      - "-c"
       - "-c"
       - "max_wal_suze = 2GB"
       - "-c"

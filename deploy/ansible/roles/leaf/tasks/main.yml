@@ -253,7 +253,7 @@
       jetstream {
         domain: {{ leaf_js_domain }}
         store_dir: "/var/lib/zebridge-leaf"
-        limits { default_max_consumers: 5000 }
+        limits { default_max_consumers: 20000 }
       }
       {% endif %}
       tls {

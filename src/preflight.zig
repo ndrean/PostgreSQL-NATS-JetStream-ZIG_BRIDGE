@@ -31,6 +31,7 @@ const pg_conn = @import("pg_conn.zig");
 const utils = @import("utils.zig");
 const pgoutput = @import("pgoutput.zig");
 const Config = @import("config.zig");
+const writer_pool = @import("writer_pool.zig");
 const RefusedTables = @import("refused_tables.zig");
 const WritableTables = @import("writable_tables.zig");
 const Topology = @import("topology.zig");
@@ -788,6 +789,8 @@ pub const Summary = struct {
     checked: usize = 0,
     with_findings: usize = 0,
     refused: usize = 0,
+    /// Enrollments at once that the writer role's connection limit leaves room for. Null: not read.
+    enroll_permits: ?u32 = null,
 };
 
 /// Inspect every table in the publication and log anything that will not work.
@@ -1136,8 +1139,9 @@ pub fn run(
         log.warn("⚠️  Tenant-column report failed: {}", .{err});
     };
 
-    reportConnectionBudget(conn, writer_role, ingress_lanes) catch |err| {
+    summary.enroll_permits = reportConnectionBudget(conn, writer_role, ingress_lanes) catch |err| blk: {
         log.warn("⚠️  Connection-budget report failed: {}", .{err});
+        break :blk null;
     };
 
     // Refusing to start is deliberately NOT the default: one PK-less table would stop
@@ -1322,8 +1326,9 @@ fn preflightRole(url: []const u8) ?[]const u8 {
 /// below what its own consumers need (one connection per ingress lane + the sweeper +
 /// the enroll permits), which would let an enrollment burst starve edge writes, or
 /// lanes starve the sweeper and enrollment.
-/// Warnings, not refusals: none of these is a guaranteed runtime failure.
-fn reportConnectionBudget(conn: *c.PGconn, writer_role: ?[]const u8, ingress_lanes: u32) !void {
+/// Warnings, not refusals: none of these is a guaranteed runtime failure. Returns how many
+/// enrollments at once the live writer limit leaves room for: the caller serves no more.
+fn reportConnectionBudget(conn: *c.PGconn, writer_role: ?[]const u8, ingress_lanes: u32) !?u32 {
     const enrolls: i64 = Config.Http.max_concurrent_enrolls;
     const lanes: i64 = ingress_lanes;
     // What the writer role must fit: every lane's connection, the sweeper's slot, and
@@ -1332,7 +1337,7 @@ fn reportConnectionBudget(conn: *c.PGconn, writer_role: ?[]const u8, ingress_lan
 
     var wr_buf: [128]u8 = undefined;
     const wr = writer_role orelse "";
-    const wr_z = std.fmt.bufPrintSentinel(&wr_buf, "{s}", .{wr}, 0) catch return;
+    const wr_z = std.fmt.bufPrintSentinel(&wr_buf, "{s}", .{wr}, 0) catch return null;
     const params = [_]?[*:0]const u8{wr_z.ptr};
     const res = c.PQexecParams(conn, "SELECT current_setting('max_connections')::int, " ++
         "COALESCE((SELECT rolconnlimit FROM pg_roles WHERE rolname = current_user), -1), " ++
@@ -1340,9 +1345,9 @@ fn reportConnectionBudget(conn: *c.PGconn, writer_role: ?[]const u8, ingress_lan
     defer c.PQclear(res);
     if (c.PQresultStatus(res) != c.PGRES_TUPLES_OK or c.PQntuples(res) != 1) return error.QueryFailed;
 
-    const max_conn = std.fmt.parseInt(i64, std.mem.span(c.PQgetvalue(res, 0, 0)), 10) catch return;
-    const reader_lim = std.fmt.parseInt(i64, std.mem.span(c.PQgetvalue(res, 0, 1)), 10) catch return;
-    const writer_lim = std.fmt.parseInt(i64, std.mem.span(c.PQgetvalue(res, 0, 2)), 10) catch return;
+    const max_conn = std.fmt.parseInt(i64, std.mem.span(c.PQgetvalue(res, 0, 0)), 10) catch return null;
+    const reader_lim = std.fmt.parseInt(i64, std.mem.span(c.PQgetvalue(res, 0, 1)), 10) catch return null;
+    const writer_lim = std.fmt.parseInt(i64, std.mem.span(c.PQgetvalue(res, 0, 2)), 10) catch return null;
 
     log.info("🔌 connection budget: reader limit {d}, writer limit {d} (needs {d}: {d} ingress lane(s) + sweeper + {d} enrollments), cluster max {d} — bridge worst case {d} (headroom {d})", .{
         reader_lim,                                                             writer_lim,                                                                        writer_needs, lanes, enrolls, max_conn,
@@ -1352,9 +1357,12 @@ fn reportConnectionBudget(conn: *c.PGconn, writer_role: ?[]const u8, ingress_lan
     if (reader_lim < 0)
         log.warn("⚠️  the reader role has NO connection limit — a bridge bug can eat the cluster's {d}. ALTER ROLE <reader> CONNECTION LIMIT 10;", .{max_conn});
     if (writer_role != null and writer_lim < 0)
-        log.warn("⚠️  the writer role has NO connection limit — same exposure. ALTER ROLE {s} CONNECTION LIMIT 20;", .{wr});
+        log.warn("⚠️  the writer role has NO connection limit — same exposure. ALTER ROLE {s} CONNECTION LIMIT {d};", .{ wr, Config.Http.pg_writer_connection_limit });
     if (reader_lim > 0 and writer_lim > 0 and reader_lim + writer_lim > @divTrunc(max_conn, 2))
-        log.warn("⚠️  bridge budget {d}+{d} exceeds half of max_connections={d} — the headroom accounting is gone", .{ reader_lim, writer_lim, max_conn });
-    if (writer_role != null and writer_lim > 0 and writer_lim < writer_needs)
-        log.warn("⚠️  writer limit {d} < {d} needed ({d} ingress lane(s) + sweeper + {d} enrollments): an enrollment burst can starve edge writes, or the lanes the sweeper. ALTER ROLE {s} CONNECTION LIMIT {d}; or lower ZB_INGRESS_LANES.", .{ writer_lim, writer_needs, lanes, enrolls, wr, writer_needs });
+        log.warn("⚠️  bridge budget {d}+{d} exceeds half of max_connections={d}: an enrollment burst at its ceiling leaves your own applications less than half. Raise max_connections to {d} or more.", .{ reader_lim, writer_lim, max_conn, 2 * (reader_lim + writer_lim) });
+    if (writer_role == null) return null;
+    const permits = writer_pool.permitsFor(writer_lim, ingress_lanes);
+    if (writer_lim > 0 and writer_lim < writer_needs)
+        log.warn("⚠️  writer limit {d} < {d} needed ({d} ingress lane(s) + sweeper + {d} enrollments): serving {d} enrollment(s) at once so that a burst does not take the lanes' connections. Re-apply --init-sql, or ALTER ROLE {s} CONNECTION LIMIT {d};", .{ writer_lim, writer_needs, lanes, enrolls, permits, wr, writer_needs });
+    return permits;
 }
