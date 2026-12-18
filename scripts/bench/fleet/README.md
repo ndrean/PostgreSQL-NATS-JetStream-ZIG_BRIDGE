@@ -59,3 +59,17 @@ at 167 changes/s, and at 500 NATS stalled until the bridge exhausted its publish
 Reconnect of every truck: 4,000 in 2.0 s, 8,000 in 5.3 s. NATS restart under normal load: the last of 4,000 back after 6 s, of 8,000 after 27 s. At 16,000 the reconnect failed in the simulator, not in NATS: its one container ran out of local ports (`cannot assign requested address`, 8,209 times), so the restart phase did not run.
 
 Per truck at the normal rate NATS holds about 450 to 520 KB and uses 0.16 to 0.22 cores per 1,000 trucks, flat from 4,000 to 16,000. The script's straight line to 80,000 trucks: 35 GB, 13 to 18 cores, 800,000 deliveries/s. A 4,000-truck customer runs with a wide margin on this machine; 16,000 is its limit at the normal rate, and doubling the rate there stalls deliveries at 160,000/s while NATS still has idle cores, a cause not found yet.
+
+### 12,000 trucks and a NATS restart
+
+Same machine, 120 zones. The live phases: 1,200 changes/s → 120,000 deliveries/s, median 240 ms, p95 455 ms (NATS 2.4 cores, 6.0 GB); 2,400/s → 240,000/s, p95 1.3 s; 4,800/s stalls near 300,000 deliveries/s, the ceiling 8,000 trucks also reached, with NATS at 2.5 cores.
+
+The restart under normal load, in three runs:
+
+| | consumer creations timed out | trucks back | the bridge |
+| --- | --- | --- | --- |
+| every device re-creates its consumers at once | 9,943 | 2,774 of 12,000 after 55 s | survived, by luck of timing |
+| devices spread over a random 0–10 s | 0 | all, the last after 30 s | stopped: 5 publish retries spent in 3 s |
+| the spread, and the bridge waits for NATS | 0 | all, the last after 35 s, every truck got every change | waited, 6 backoffs, no restart |
+
+A NATS restart forgets every tail consumer (they live in its memory), so every device creates them again through the one JetStream API. Both clients now wait a random part of 10 s first (libzb `reconnect_spread_ms`, zb-client-ts `RECONNECT_SPREAD_MS`), and the simulator does the same. The bridge used to treat a NATS that is away during a multi-lane publish like one that refuses; it now waits for it, as it already did on the single-lane path and at startup. A fixed 10 s window means the rate of creations grows with the fleet: about 2,400/s here, 16,000/s at 80,000 trucks.
