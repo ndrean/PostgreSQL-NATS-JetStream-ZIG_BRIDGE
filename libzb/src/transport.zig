@@ -465,6 +465,14 @@ pub const Transport = struct {
         };
     }
 
+    /// The message at `seq` in `stream`, by direct get — or null when the stream holds none there.
+    pub fn msgAt(self: *Transport, stream: []const u8, seq: u64) !?*nats.Message {
+        return self.js.getMsg(stream, .{ .seq = seq, .direct = true }) catch |err| switch (err) {
+            error.MessageNotFound => null,
+            else => err,
+        };
+    }
+
     pub const WindowWrite = struct { subject: []const u8, data: []const u8, msg_id: []const u8 };
 
     /// A window of JetStream publishes, every write sent before any PubAck is awaited:

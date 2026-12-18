@@ -24,6 +24,7 @@ The reference for running ZeBridge: the CLI, the doctor (`--diagnose`), what nee
   - [Two things checked at startup, before a byte is allocated](#two-things-checked-at-startup-before-a-byte-is-allocated)
   - [What happens when a row does not fit](#what-happens-when-a-row-does-not-fit)
 - [NATS streams and buckets](#nats-streams-and-buckets)
+- [A power loss on the NATS machine](#a-power-loss-on-the-nats-machine)
 - [Sweeper](#sweeper)
 - [Slots](#slots)
 - [Architecture \& Internals](#architecture--internals)
@@ -666,6 +667,35 @@ The CDC stream family is owned by the bridge: at boot it creates any missing `CD
 **Storage reserved per tenant.** JetStream reserves each stream's byte cap up front, whatever it holds: per tenant `CDC_MAX_BYTES` (128 MiB) plus `READINGS_MAX_BYTES` (64 MiB; every tenant has a readings stream, used or not), plus 2 GiB for MUTATIONS and VERDICTS. 50 tenants reserve about 11 GiB, 800 about 152 GiB. Without `max_file_store`, nats-server allows 75% of the disk space free when it starts, so the same conf can start one day and not the next. Set `max_file_store` in the `jetstream` block to what the disk can really hold; if the tenants do not fit, lower the two caps. When the total does not fit, the bridge refuses to start with `StorageResourcesExceeded`.
 
 Consumers use these streams to interact with NATS; the exact names are declared in `grammar.json`.
+
+[⬆️](#table-of-contents)
+
+---
+
+## A power loss on the NATS machine
+
+nats-server acknowledges a publish before it reaches the disk, and flushes every `sync_interval` (2 minutes by default). A process crash loses nothing: the operating system still holds the data. A power loss or a kernel crash loses what NATS acknowledged since its last flush. PostgreSQL, on another machine, keeps everything; what matters is where the slot stands.
+
+Two settings make NATS's loss one that the slot replays:
+
+- **`sync_interval: "5s"`** in nats-server's `jetstream {}` block. `--init-nats` writes it.
+- **`CONFIRM_HOLD_MS`** (bridge, default 6000): the bridge confirms a WAL position to PostgreSQL only once NATS acknowledged it that long ago. Keep it above `sync_interval`. With it, the slot never passes what NATS has on disk: after a power loss the bridge replays the lost changes from the slot. Set to 0, the bridge confirms on the acknowledgement, and a power loss can lose changes for good.
+
+What the flush costs nats-server (measured 2026-12-18, `nats bench js pub`, one client, 300-byte messages, file store, nats-server 2.15.4, Apple M2 Pro SSD; three rounds in alternating order for async):
+
+| `sync_interval` | async publish | sync publish (one at a time) | worst latency |
+| --- | --- | --- | --- |
+| default (2 min) | 218,400–218,700 msg/s | 17,150 msg/s | 4–6 ms |
+| `"5s"` | 214,300–217,200 msg/s | 17,230 msg/s | 21–36 ms (async), 4 ms (sync) |
+| `always` | 345 msg/s | 319 msg/s | 1.5 s (async), 18 ms (sync) |
+
+Every 5 s costs 1–2 % of the async rate and one pause of a few tens of milliseconds while the flush runs; the 99th percentile does not move. `always` is not an option for the bridge: 4,000 trucks at 5 messages a minute already need 333 msg/s. Measured on macOS; on Linux a flush is `fsync`, so redo the measure on the target disk before relying on these figures.
+
+The hold costs WAL, not speed: PostgreSQL keeps about `CONFIRM_HOLD_MS` more of it, and a bridge stopped with SIGTERM confirms only the positions already held that long, so its next start replays the last few seconds, as any restart replays what the slot had not confirmed.
+
+Replay restores the data, not the sequence numbers. The stream grows again from its last flushed message, so new messages take the numbers of the lost ones. A client whose position is in that range checks, at each reconnect, that the message at its position is the one it applied (by direct get; it records the message's `Nats-Msg-Id` with the position). If it is not, the client logs `stream rewritten (the message at position N is not the one applied) — position reset` and catches up from its chain, as after a restarted stream. The check needs the client grant `DIRECT.GET.CDC_*` from a current `--init-nats`; on a hub with older grants it is skipped.
+
+`scripts/scenarios/nats_power_loss.py` plays it: NATS's store is copied while NATS is frozen (the last flush), two tenants are written for 3 s, then the bridge and NATS are killed and the store restored. Every client, in libzb and zb-client-ts, matches PostgreSQL: online (applied the lost rows, back after the stream grew past its position), offline, and fresh. Without the client check, the online clients miss 29 of the 40 rows written after the loss.
 
 [⬆️](#table-of-contents)
 

@@ -595,6 +595,9 @@ authorization {
 }
 
 jetstream {
+  # Flush to disk every 5 s (default 2 min): below the bridge's CONFIRM_HOLD_MS (6 s), so a power
+  # loss never takes what the bridge has confirmed to PostgreSQL.
+  sync_interval: "5s"
   # Consumers per stream: every device holds one on each stream it reads, and a reconnect
   # leaves the old one for two minutes. nats-server 2.15+ would cap it at 1000. The cap
   # stays, against a consumer leak; raise it as the fleet grows.

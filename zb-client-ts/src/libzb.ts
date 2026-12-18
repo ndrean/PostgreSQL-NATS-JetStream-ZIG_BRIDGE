@@ -1790,6 +1790,12 @@ export class ZeBridge {
     try { await this.run(`ALTER TABLE _zebridge_generations ADD COLUMN seed_epoch INTEGER NOT NULL DEFAULT 0`); } catch { /* present */ }
     try { await this.run(`ALTER TABLE _zebridge_stream_seq ADD COLUMN created TEXT`); } catch { /* present */ }
     try { await this.run(`ALTER TABLE _zebridge_stream_seq ADD COLUMN born_empty INTEGER`); } catch { /* present */ }
+    // The `Nats-Msg-Id` of the applied message at `last_id_seq`; it speaks for the position only while
+    // `last_id_seq = last_seq` (a cut or a delta moves the position without a message). The gap rule
+    // fetches the message at the position and compares: NATS that lost its last writes (a power loss
+    // before its fsync) hands their sequence numbers to new messages (nats_power_loss.py).
+    try { await this.run(`ALTER TABLE _zebridge_stream_seq ADD COLUMN last_id TEXT`); } catch { /* present */ }
+    try { await this.run(`ALTER TABLE _zebridge_stream_seq ADD COLUMN last_id_seq ${this.dialect.int64}`); } catch { /* present */ }
     // §10jc: the seed gate persisted with its watermark (it died with the process: a
     // client killed after a re-seed re-applied, on relaunch, what its chain already
     // carried in newer versions).
@@ -5322,7 +5328,13 @@ export class ZeBridge {
         const knownCreated = this.streamCreated.get(streamName);
         const recreated = !!knownCreated && created !== '' && knownCreated !== created;
         if (recreated) this.appendLog('SYNC', `${streamName}: stream recreated (created ${created}, was ${knownCreated}) — position ${streamGaps[streamName].stored} reset`);
-        const restartedNow = recreated || streamGaps[streamName].stored > info.state.last_seq;
+        // Rewritten: same stream, but the message at the position is not the one applied (NATS lost
+        // acknowledged writes and grew back over them; `stored > last_seq` misses it once it has).
+        const stored0 = streamGaps[streamName].stored;
+        const rewritten = !recreated && stored0 > 0 && stored0 >= info.state.first_seq && stored0 <= info.state.last_seq
+          && (await this.sameMessageAt(jsm, streamName, stored0)) === false;
+        if (rewritten) this.appendLog('SYNC', `${streamName}: stream rewritten (the message at position ${stored0} is not the one applied) — position reset`, 'GAP');
+        const restartedNow = recreated || rewritten || streamGaps[streamName].stored > info.state.last_seq;
         // core.streamHasGap's exception: the identity was recorded on a stream that had never held a message, and it is
         // that stream still. Never after a restart, whatever the stream looks like now.
         streamGaps[streamName].bornEmpty = !restartedNow && !!knownCreated && this.streamBornEmpty.has(streamName);
@@ -5330,7 +5342,7 @@ export class ZeBridge {
           // The feed restarted under us: the position is meaningless in the new
           // numbering. Reset it, or fullPredates reads the fresh chain's small
           // cutoff_seq as "older than where I am" and skips the full this gap needs.
-          this.appendLog('SYNC', `${streamName}: stream restarted (position ${streamGaps[streamName].stored} beyond last_seq ${info.state.last_seq}) — position reset`, 'GAP');
+          if (!rewritten) this.appendLog('SYNC', `${streamName}: stream restarted (position ${streamGaps[streamName].stored} beyond last_seq ${info.state.last_seq}) — position reset`, 'GAP');
           streamGaps[streamName].stored = 0;
           this.globalSyncState.seq[streamName] = 0;
           this.restarted.add(streamName);
@@ -5884,6 +5896,13 @@ export class ZeBridge {
                 this.appendLog('SQLITE', `Failed to persist ${streamName} position: ${e}`, 'ERROR');
               }
             }
+            const atPosition = toAck.find((m) => m.seq === maxSeq && m.seq === this.globalSyncState.seq[streamName]);
+            const posId = atPosition?.headers?.get?.('Nats-Msg-Id');
+            if (posId) {
+              try {
+                await this.run(`UPDATE _zebridge_stream_seq SET last_id = ?, last_id_seq = ? WHERE stream = ? AND last_seq = ?`, posId, maxSeq, streamName, maxSeq);
+              } catch { /* the check is skipped for this position, never failed */ }
+            }
             if (mt && mc) {
               const inTarget = toAck.filter((m) => (m.seq ?? 0) <= mt.target);
               mc.messages = inTarget.length;
@@ -6117,6 +6136,27 @@ export class ZeBridge {
   /// attempt per entry and, past the duplicate window, a `stale` for a write that had
   /// in fact been accepted. The grant is per key —
   /// `$JS.API.DIRECT.GET.VERDICTS.mutation_ack.<principal>.>` — scoped like `$KV.tenants`.
+  /// Is the message at `seq` still the one applied there? False when NATS holds another or none;
+  /// null when it cannot tell (no id recorded for this position, no direct get, an error): the
+  /// check is then skipped, never failed.
+  private async sameMessageAt(jsm: any, stream: string, seq: number): Promise<boolean | null> {
+    let want: string | undefined;
+    try {
+      const r = (await this.run(`SELECT last_id FROM _zebridge_stream_seq WHERE stream = ? AND last_seq = ? AND last_id_seq = ?`, stream, seq, seq))[0];
+      want = r?.last_id ?? undefined;
+    } catch { return null; }
+    if (!want || !jsm.direct?.getMessage) return null;
+    try {
+      const m = await jsm.direct.getMessage(stream, { seq });
+      if (!m) return false;
+      const got = m.header?.get?.('Nats-Msg-Id');
+      return got ? got === want : null;
+    } catch (e: any) {
+      if (e?.code === '404' || e?.code === 404 || /no message found|not found/i.test(String(e?.message ?? e))) return false;
+      return null;
+    }
+  }
+
   private async collectMissedVerdicts(rows: any[], manager?: Promise<any>): Promise<Set<string>> {
     const settled = new Set<string>();
     if (!this.nc || !rows.length) return settled;

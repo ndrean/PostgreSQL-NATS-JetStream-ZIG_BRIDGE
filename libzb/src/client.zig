@@ -1677,6 +1677,11 @@ pub const SyncClient = struct {
         try execDdl(&self.st, "CREATE TABLE IF NOT EXISTS _zbz_stream_seq (stream TEXT PRIMARY KEY, last_seq INTEGER NOT NULL, created TEXT, born_empty INTEGER)");
         // A replica made before `born_empty` (core.streamHasGap): the column is added; refused, harmlessly, on one that has it.
         execDdl(&self.st, "ALTER TABLE _zbz_stream_seq ADD COLUMN born_empty INTEGER") catch {};
+        // The `Nats-Msg-Id` of the message at the position, when the position came from applying it (null
+        // when it came from a cut or a delta). The gap rule fetches the message at the position and
+        // compares: NATS that lost its last writes (a power loss before its fsync) hands their sequence
+        // numbers to new messages, and a client trusting the number skips them (nats_power_loss.py).
+        execDdl(&self.st, "ALTER TABLE _zbz_stream_seq ADD COLUMN last_id TEXT") catch {};
         try self.ensureGenerations();
         for (self.followed) |table| {
             const bytes = (try self.t.kvGet(a, self.kv_schemas, table)) orelse {
@@ -2104,8 +2109,36 @@ pub const SyncClient = struct {
     fn persistSeq(self: *SyncClient, stream: []const u8, seq: u64) !void {
         var qa = std.heap.ArenaAllocator.init(self.a);
         defer qa.deinit();
-        _ = try self.st.query(qa.allocator(), "INSERT INTO _zbz_stream_seq (stream, last_seq) VALUES (?, ?) ON CONFLICT(stream) DO UPDATE SET last_seq = excluded.last_seq", &.{ .{ .text = stream }, .{ .integer = @intCast(seq) } });
+        _ = try self.st.query(qa.allocator(), "INSERT INTO _zbz_stream_seq (stream, last_seq, last_id) VALUES (?, ?, NULL) ON CONFLICT(stream) DO UPDATE SET last_seq = excluded.last_seq, last_id = NULL", &.{ .{ .text = stream }, .{ .integer = @intCast(seq) } });
         try self.frontiersPassed(stream, seq);
+    }
+
+    /// The position taken from an applied message, with that message's id (see `last_id`).
+    fn persistSeqId(self: *SyncClient, stream: []const u8, seq: u64, id: []const u8) !void {
+        var qa = std.heap.ArenaAllocator.init(self.a);
+        defer qa.deinit();
+        _ = try self.st.query(qa.allocator(), "INSERT INTO _zbz_stream_seq (stream, last_seq, last_id) VALUES (?, ?, ?) ON CONFLICT(stream) DO UPDATE SET last_seq = excluded.last_seq, last_id = excluded.last_id", &.{ .{ .text = stream }, .{ .integer = @intCast(seq) }, .{ .text = id } });
+        try self.frontiersPassed(stream, seq);
+    }
+
+    fn storedId(self: *SyncClient, a: std.mem.Allocator, stream: []const u8) !?[]const u8 {
+        const rows = try self.st.query(a, "SELECT last_id FROM _zbz_stream_seq WHERE stream = ?", &.{.{ .text = stream }});
+        if (rows.len == 0 or rows[0][0] != .text) return null;
+        return rows[0][0].text;
+    }
+
+    /// Is the message at `seq` still the one this client applied? False when NATS answers with another
+    /// message or none. Null when it cannot tell (no id recorded, a hub without the grant, no answer):
+    /// the check is then skipped, never failed.
+    fn sameMessageAt(self: *SyncClient, a: std.mem.Allocator, stream: []const u8, seq: u64) ?bool {
+        const want = (self.storedId(a, stream) catch return null) orelse return null;
+        const m = self.t.msgAt(stream, seq) catch |err| {
+            log.debug("{s}: the message at {d} could not be checked ({s})", .{ stream, seq, @errorName(err) });
+            return null;
+        } orelse return false;
+        defer m.deinit();
+        const got = m.headerGet("Nats-Msg-Id") orelse return null;
+        return std.mem.eql(u8, got, want);
     }
 
     /// §10jc: the stream's `Flow`.
@@ -2164,8 +2197,10 @@ pub const SyncClient = struct {
 
     /// Inside an apply's transaction: the position follows the batch (in order, §10jc).
     fn positionAfter(self: *SyncClient, stream: []const u8, last: u64, max_seq: u64, messages: []const *@import("nats").JetStreamMessage) !void {
-        _ = messages;
-        if (max_seq > last) try self.persistSeq(stream, max_seq);
+        if (max_seq <= last) return;
+        for (messages) |m| if (m.metadata.sequence.stream == max_seq) if (m.msg.headerGet("Nats-Msg-Id")) |id|
+            return self.persistSeqId(stream, max_seq, id);
+        try self.persistSeq(stream, max_seq);
     }
 
     /// §10jc: a gap closes by recreating the consumer from the position: forget the old
@@ -2221,15 +2256,22 @@ pub const SyncClient = struct {
             const recreated = if (known_created) |kc| (created.len > 0 and !std.mem.eql(u8, kc, created)) else false;
             // The identity was recorded on a stream that had never held a message, and it is that stream still.
             const born_empty = known_created != null and !recreated and try self.storedBornEmpty(stream);
-            if (core.streamHasGap(first, stored, last, born_empty) or recreated) {
+            // Rewritten: same stream, but the message at the position is not the one applied. NATS lost
+            // acknowledged writes (a power loss before its fsync) and the stream grew back over them;
+            // `stored > last_seq` misses it once the new messages pass the position.
+            const rewritten = !recreated and stored > 0 and stored >= first and stored <= last and
+                (self.sameMessageAt(a, stream, @intCast(stored)) orelse true) == false;
+            if (core.streamHasGap(first, stored, last, born_empty) or recreated or rewritten) {
                 try gapped.put(a, stream, first);
                 // The feed restarted under us (position beyond last_seq): the position is
                 // meaningless in the new numbering. Reset it, or `fullPredates` reads the
                 // fresh chain's small cutoff_seq as "older than where I am" and skips the
                 // very full this gap needs (measured: slot_loss.py, 2026-08-29).
-                if (recreated or (last >= 0 and stored > last)) {
+                if (recreated or rewritten or (last >= 0 and stored > last)) {
                     if (recreated) {
                         log.warn("{s}: stream recreated (created {s}, was {s}) — position {d} reset", .{ stream, created, known_created.?, stored });
+                    } else if (rewritten) {
+                        log.warn("{s}: stream rewritten (the message at position {d} is not the one applied) — position reset", .{ stream, stored });
                     } else {
                         log.warn("{s}: stream restarted (position {d} beyond last_seq {d}) — position reset", .{ stream, stored, last });
                     }
@@ -8294,7 +8336,7 @@ test "measurement: isolated replay counts committed outcomes and excludes events
     client.rebase = .empty;
     client.gated = 0;
     try client.st.execSimple("CREATE TABLE item (id INTEGER PRIMARY KEY, value TEXT NOT NULL)");
-    try client.st.execSimple("CREATE TABLE _zbz_stream_seq (stream TEXT PRIMARY KEY, last_seq INTEGER)");
+    try client.st.execSimple("CREATE TABLE _zbz_stream_seq (stream TEXT PRIMARY KEY, last_seq INTEGER, last_id TEXT)");
     try ensureInbox(&client.st);
     const state: TableState = .{ .pk = &.{"id"}, .cols = &.{ "id", "value" }, .version_col = null, .tenant_col = null, .tombstone_col = null, .routes = &.{"CDC_acme"} };
     try client.states.put(a, "item", state);
@@ -8313,6 +8355,7 @@ test "measurement: isolated replay counts committed outcomes and excludes events
     var raw: [2]@import("nats").Message = undefined;
     raw[0].data = try encodeMsgpack(a, first);
     raw[1].data = try encodeMsgpack(a, later);
+    for (&raw) |*r| r.headers = .{}; // the apply reads the position's Nats-Msg-Id
     var messages = [_]@import("nats").JetStreamMessage{
         .{ .msg = &raw[0], .nc = undefined, .metadata = .{ .stream = "CDC_acme", .sequence = .{ .stream = 5 } } },
         .{ .msg = &raw[1], .nc = undefined, .metadata = .{ .stream = "CDC_acme", .sequence = .{ .stream = 6 } } },
@@ -8355,7 +8398,7 @@ fn frontierClient(a: std.mem.Allocator) !SyncClient {
     client.open_tenants = &.{"_default"};
     client.cdc_public = "CDC_PUBLIC";
     client.cdc_prefix = "CDC_";
-    try client.st.execSimple("CREATE TABLE _zbz_stream_seq (stream TEXT PRIMARY KEY, last_seq INTEGER NOT NULL, created TEXT)");
+    try client.st.execSimple("CREATE TABLE _zbz_stream_seq (stream TEXT PRIMARY KEY, last_seq INTEGER NOT NULL, created TEXT, last_id TEXT)");
     try client.ensureGenerations();
     return client;
 }
@@ -8400,6 +8443,7 @@ test "applied frontier: a table that already holds the events skips them, one th
     var ptrs: [4]*@import("nats").JetStreamMessage = undefined;
     for (evs, 0..) |e, i| {
         raw[i].data = try encodeMsgpack(a, (try std.json.parseFromSlice(Value, a, e, .{})).value);
+        raw[i].headers = .{}; // the apply reads the position's Nats-Msg-Id
         messages[i] = .{ .msg = &raw[i], .nc = undefined, .metadata = .{ .stream = "CDC_acme", .sequence = .{ .stream = seqs[i] } } };
         ptrs[i] = &messages[i];
     }
@@ -8430,7 +8474,7 @@ test "applied frontier: only the identity it was taken on counts, it survives a 
     defer client.st.close();
     try client.states.put(a, "a", tenantState(&.{"CDC_acme"}, "CDC_PUBLIC"));
     try client.states.put(a, "b", tenantState(&.{"CDC_acme"}, "CDC_PUBLIC"));
-    try client.st.execSimple("INSERT INTO _zbz_stream_seq VALUES ('CDC_acme', 300, 'inc-2'), ('CDC_PUBLIC', 40, 'pub-1')");
+    try client.st.execSimple("INSERT INTO _zbz_stream_seq (stream, last_seq, created) VALUES ('CDC_acme', 300, 'inc-2'), ('CDC_PUBLIC', 40, 'pub-1')");
     // a: taken on the stream's current identity (kept). b: on a previous one (dead).
     try client.st.execSimple("INSERT INTO _zbz_frontier VALUES ('a', 'CDC_acme', 'inc-2', 500), ('a', 'CDC_PUBLIC', 'pub-1', 90), ('b', 'CDC_acme', 'inc-1', 500)");
     try client.loadFrontiers(a, "a");
@@ -8462,7 +8506,7 @@ test "applied frontier: a failed read fails closed, and a parked route stays par
     var client = try frontierClient(a);
     defer client.st.close();
     try client.states.put(a, "a", tenantState(&.{"CDC_acme"}, "CDC_PUBLIC"));
-    try client.st.execSimple("INSERT INTO _zbz_stream_seq VALUES ('CDC_acme', 300, 'inc-1')");
+    try client.st.execSimple("INSERT INTO _zbz_stream_seq (stream, last_seq, created) VALUES ('CDC_acme', 300, 'inc-1')");
     try client.st.execSimple("INSERT INTO _zbz_frontier VALUES ('a', 'CDC_acme', 'inc-1', 500)");
     try client.loadFrontiers(a, "a");
     try std.testing.expectEqual(@as(usize, 1), client.states.getPtr("a").?.frontiers.items.len);

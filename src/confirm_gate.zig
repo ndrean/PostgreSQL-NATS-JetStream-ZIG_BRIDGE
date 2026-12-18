@@ -1,0 +1,100 @@
+//! The position the bridge may confirm to PostgreSQL: one that became safe at least `hold_ms` ago.
+//!
+//! nats-server acknowledges a publish before it fsyncs (`sync_interval`, 2 min by default; the generated
+//! conf sets 5 s). A power loss or kernel crash on its machine loses what was acknowledged since the last
+//! fsync, while PostgreSQL, on its own machine, keeps every position it was told. Confirmed at once, the
+//! slot is past those changes and nothing replays them; worse, the restarted stream hands the lost
+//! sequence numbers to new changes, which a client that had applied the lost ones skips as already seen
+//! (nats_power_loss.py). Confirmed only once older than the sync interval, a position is on NATS's disk,
+//! and the slot replays whatever NATS lost, in order, under the same sequence numbers.
+//!
+//! Hold 0 confirms at once (the behaviour before this gate). The cost of a hold is that much more WAL
+//! retained, and that much more replayed after a restart; JetStream's dedup window absorbs the replay.
+
+pub const ConfirmGate = struct {
+    hold_ms: i64,
+    samples: [capacity]Sample = undefined,
+    head: usize = 0, // the oldest sample
+    len: usize = 0,
+    released: u64 = 0,
+
+    const capacity = 1024;
+    /// Offers this close together share one sample (1024 samples then cover 51 s).
+    const coalesce_ms = 50;
+    const Sample = struct { at_ms: i64, lsn: u64 };
+
+    pub fn init(hold_ms: u64) ConfirmGate {
+        return .{ .hold_ms = @intCast(hold_ms) };
+    }
+
+    /// `lsn` became safe to confirm at `now_ms` (monotonic): NATS acknowledged everything up to it, or
+    /// the pipeline is drained up to it.
+    pub fn offer(self: *ConfirmGate, lsn: u64, now_ms: i64) void {
+        if (lsn <= self.newest()) return;
+        if (self.len > 0) {
+            const last = &self.samples[(self.head + self.len - 1) % capacity];
+            // Close to the newest sample, or no room: move the newest forward. Its time becomes later, so
+            // the position it replaces is held a little longer, never less.
+            if (now_ms - last.at_ms < coalesce_ms or self.len == capacity) {
+                last.* = .{ .at_ms = now_ms, .lsn = lsn };
+                return;
+            }
+        }
+        self.samples[(self.head + self.len) % capacity] = .{ .at_ms = now_ms, .lsn = lsn };
+        self.len += 1;
+    }
+
+    /// The newest offered position at least `hold_ms` old; it never goes down.
+    pub fn release(self: *ConfirmGate, now_ms: i64) u64 {
+        while (self.len > 0 and now_ms - self.samples[self.head].at_ms >= self.hold_ms) {
+            self.released = @max(self.released, self.samples[self.head].lsn);
+            self.head = (self.head + 1) % capacity;
+            self.len -= 1;
+        }
+        return self.released;
+    }
+
+    fn newest(self: *const ConfirmGate) u64 {
+        return if (self.len > 0) self.samples[(self.head + self.len - 1) % capacity].lsn else self.released;
+    }
+};
+
+const testing = @import("std").testing;
+
+test "confirm gate: a position is released only once it is hold_ms old" {
+    var g = ConfirmGate.init(6000);
+    g.offer(100, 1000);
+    g.offer(200, 3000);
+    try testing.expectEqual(@as(u64, 0), g.release(6999));
+    try testing.expectEqual(@as(u64, 100), g.release(7000));
+    try testing.expectEqual(@as(u64, 100), g.release(8999));
+    try testing.expectEqual(@as(u64, 200), g.release(9000));
+    g.offer(150, 9000); // behind what was offered: ignored, released never goes down
+    try testing.expectEqual(@as(u64, 200), g.release(20000));
+}
+
+test "confirm gate: hold 0 releases at once" {
+    var g = ConfirmGate.init(0);
+    g.offer(42, 5);
+    try testing.expectEqual(@as(u64, 42), g.release(5));
+}
+
+test "confirm gate: coalesced and overflowing offers are held from the later time, never less" {
+    var g = ConfirmGate.init(1000);
+    g.offer(10, 0);
+    g.offer(20, 30); // within coalesce_ms: replaces the sample, now dated 30
+    try testing.expectEqual(@as(u64, 0), g.release(999));
+    try testing.expectEqual(@as(u64, 20), g.release(1030));
+
+    var full = ConfirmGate.init(1000);
+    var t: i64 = 0;
+    var lsn: u64 = 1;
+    while (lsn <= ConfirmGate.capacity + 10) : ({
+        lsn += 1;
+        t += 100;
+    }) full.offer(lsn, t);
+    // Every sample is at least 100 ms apart; past capacity the newest one moved forward. Nothing offered
+    // after `t - 1000` may be released at `t`.
+    const at = t - 100;
+    try testing.expect(full.release(at) <= @as(u64, @intCast(@divTrunc(at - 1000, 100) + 1)));
+}
