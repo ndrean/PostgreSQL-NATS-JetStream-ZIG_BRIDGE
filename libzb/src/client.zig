@@ -501,6 +501,10 @@ pub const SyncClient = struct {
     /// outbox retry_at reservations survive restart and back off per entry.
     next_outbox_retry_ms: i64 = 0,
     outbox_reconnect_epoch: u32 = 0,
+    /// `reconnectHold`: the reconnect epoch it last saw (null: none yet), and the monotonic
+    /// time before which no consumer is re-created.
+    reopen_epoch: ?u32 = null,
+    reopen_after_ms: i64 = 0,
     outbox_retry_on_reconnect: bool = false,
     outbox_next_check_ms: i64 = 0,
     outbox_clock_ms: i64 = 0,
@@ -659,6 +663,9 @@ pub const SyncClient = struct {
     const Dark = struct { retry_at_ms: i64, backoff_ms: i64 };
     const dark_backoff_first_ms: i64 = 5_000;
     const dark_backoff_max_ms: i64 = 60_000;
+    /// The window over which a fleet's devices re-create their consumers after a reconnect
+    /// (`reconnectHold`; zb-client-ts `RECONNECT_SPREAD_MS`).
+    const reconnect_spread_ms: u32 = 10_000;
     /// The server reaps a tail consumer idle this long (`inactive_threshold`). A host
     /// that stops polling for longer gets a fresh consumer at the stored position —
     /// the reaped one answers the next fetch with `NoResponders` (nats.zig patch).
@@ -4837,10 +4844,11 @@ pub const SyncClient = struct {
         const now = nowMillis();
         if (self.dark.getPtr(stream)) |d| {
             d.backoff_ms = @min(d.backoff_ms * 2, dark_backoff_max_ms);
-            d.retry_at_ms = now + d.backoff_ms;
+            // Up to half again at random: devices that failed together must not retry together.
+            d.retry_at_ms = now + d.backoff_ms + self.randomBelow(@intCast(@divTrunc(d.backoff_ms, 2)));
         } else {
             const key = self.aa().dupe(u8, stream) catch return;
-            self.dark.put(self.aa(), key, .{ .retry_at_ms = now + dark_backoff_first_ms, .backoff_ms = dark_backoff_first_ms }) catch return;
+            self.dark.put(self.aa(), key, .{ .retry_at_ms = now + dark_backoff_first_ms + self.randomBelow(dark_backoff_first_ms / 2), .backoff_ms = dark_backoff_first_ms }) catch return;
             log.warn("⚠️ {s}: unreadable ({s}) — set aside, the other streams go on; retried with backoff", .{ stream, @errorName(err) });
         }
         self.dropTail(stream);
@@ -5161,6 +5169,29 @@ pub const SyncClient = struct {
         };
     }
 
+    /// After an automatic reconnect, consumers are re-created only after a random part of
+    /// `reconnect_spread_ms`; those that survived deliver meanwhile. A NATS restart forgets
+    /// every tail consumer (they live in its memory), and a fleet that re-creates them at once
+    /// times out on the JetStream API (fleet bench, 12,000 devices: 9,943 creations timed out,
+    /// a quarter back after 55 s). zb-client-ts holds the same way.
+    fn reconnectHold(self: *SyncClient) bool {
+        const now = @divTrunc(usMono(), 1000);
+        const epoch = self.t.conn.reconnect_epoch.load(.acquire);
+        if (self.reopen_epoch) |seen| if (seen != epoch) {
+            const d = self.randomBelow(reconnect_spread_ms);
+            self.reopen_after_ms = now + d;
+            log.info("reconnected — consumers re-open in {d} ms (spread over {d} s so a fleet does not ask NATS at once)", .{ d, reconnect_spread_ms / 1000 });
+        };
+        self.reopen_epoch = epoch;
+        return now < self.reopen_after_ms;
+    }
+
+    fn randomBelow(self: *SyncClient, n: u32) i64 {
+        var bytes: [4]u8 = undefined;
+        self.t.conn.io.random(&bytes);
+        return std.mem.readInt(u32, &bytes, .little) % n;
+    }
+
     fn outboxRetryJitter(self: *SyncClient) i64 {
         var bytes: [2]u8 = undefined;
         self.t.conn.io.random(&bytes);
@@ -5192,7 +5223,9 @@ pub const SyncClient = struct {
         // cheaper as its chains' deltas (core.streamDeltaChoice), exactly as on a reopen.
         // Before any tail is read; a stream that moves forward drops its tail, and what
         // the old consumer still delivers is a straggler, acked and not applied.
-        {
+        const holding = self.reconnectHold();
+        // Held, the delta path waits too (it asks the JetStream API for every stream).
+        if (!holding) {
             const epoch = self.t.conn.reconnect_epoch.load(.acquire);
             if (self.delta_epoch) |seen| if (seen != epoch and self.synced_once and self.t.conn.getStatus() == .connected) {
                 log.info("reconnected — weighing the delta path for the backlog", .{});
@@ -5263,6 +5296,8 @@ pub const SyncClient = struct {
             // re-open them all at the stored positions; the next poll reads. One that
             // cannot be re-opened is set aside rather than failing the rest.
             error.NoResponders => {
+                // Spent as a wait, so a host's loop does not spin until the hold ends.
+                if (holding) return .{ .applied = 0, .settled = try self.drainVerdictsWith(wait_ms, 1), .changed_tables = changed_map.keys(), .seeded = seeded_map.keys(), .unreadable = unreadable };
                 tr("fetch → NoResponders: every tail's consumer is gone — reopening all", .{});
                 for (live.items) |stream| {
                     const tl = self.tailFor(stream) catch |e| {
@@ -5280,7 +5315,7 @@ pub const SyncClient = struct {
         // By NAME, not by index — `gone` is ordered like `live`. A re-open that fails
         // (the stream was deleted, the grant withdrawn) sets that stream aside.
         for (mb.gone, 0..) |g, i| {
-            if (!g) continue;
+            if (!g or holding) continue;
             log.warn("{s}: tail consumer gone — reopening", .{live.items[i]});
             const tl = self.tailFor(live.items[i]) catch |e| {
                 self.markDark(live.items[i], e);
@@ -11253,4 +11288,26 @@ test "failed outbox insert rolls back stamp adoption and optimistic UPDATE acros
     try std.testing.expectEqualStrings("orig", try incTestTitle(&reopened, a));
     try std.testing.expectEqual(@as(usize, 0), (try incTestOutbox(&reopened, a)).len);
     try std.testing.expectEqual(@as(usize, 0), (try reopened.st.query(a, "SELECT * FROM _zbz_stamp", &.{})).len);
+}
+
+test "reconnect hold: consumers re-open after a random part of the spread, never on the first connection" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var conn = @import("nats").Connection.init(a, std.testing.io, .{});
+    defer conn.deinit();
+    var t: transport.Transport = undefined;
+    var cl = try orderTestClient(a, ":memory:", &conn, &t);
+    defer cl.st.close();
+    try std.testing.expect(!cl.reconnectHold()); // the first connection: nothing to spread
+    var held: usize = 0;
+    for (0..20) |_| {
+        _ = conn.reconnect_epoch.fetchAdd(1, .release);
+        const before = @divTrunc(usMono(), 1000);
+        if (cl.reconnectHold()) held += 1;
+        try std.testing.expect(cl.reopen_after_ms < before + SyncClient.reconnect_spread_ms + 1_000);
+    }
+    try std.testing.expect(held >= 18); // a hold under 1 ms is possible, twice in 20 is not
+    cl.reopen_after_ms = 0;
+    try std.testing.expect(!cl.reconnectHold()); // the same epoch: no new hold
 }

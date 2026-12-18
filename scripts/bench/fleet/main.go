@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nkeys"
+	"math/rand/v2"
 	"os"
 	"regexp"
 	"sort"
@@ -209,8 +210,10 @@ func main() {
 								nats.DisconnectErrHandler(func(_ *nats.Conn, _ error) { t.lost.Store(time.Now().UnixMilli()); t.back.Store(0) }),
 								nats.ReconnectHandler(func(_ *nats.Conn) {
 									go func() {
+										// As both clients do: a random hold within 10 s, then retries 2–6 s apart.
+										time.Sleep(rand.N(10 * time.Second))
 										for !t.open() {
-											time.Sleep(2 * time.Second)
+											time.Sleep(2*time.Second + rand.N(4*time.Second))
 										}
 										t.back.Store(time.Now().UnixMilli())
 									}()

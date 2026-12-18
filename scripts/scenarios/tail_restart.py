@@ -3,7 +3,8 @@
 
 libzb, then zb-client-ts: the server reports every CDC consumer as `mem_storage`; NATS is
 restarted, which forgets them; rows written afterwards reach the same client process. The
-position is the client's, so the new consumers start where the replica is.
+position is the client's, so the new consumers start where the replica is, after a random
+hold so that a fleet does not ask NATS at once. The bridge's side of a NATS restart: bridge_nats.py.
 
 Needs psql and nats-server, a ReleaseFast bridge and libzb, and a PostgreSQL superuser at
 127.0.0.1:${ZB_TEST_PG_PORT:-5432}. Private stack.
@@ -61,6 +62,8 @@ async def run(tmp, kind, name):
         secs = await until(lambda: c.rows() == final, 90)
         check(f"{name}: the rows written after the restart arrive, the replica exact ({secs} s)", secs is not None)
         check(f"{name}: the same process, still following", c.exited() is None and c.p.pid == pid)
+        # A fleet re-creates its consumers over a spread, not all at once (fleet bench, 12,000 devices).
+        check(f"{name}: consumers re-opened after a random hold", "consumers re-open in" in open(c.log).read())
     finally:
         if c: c.stop()
         s.stop()

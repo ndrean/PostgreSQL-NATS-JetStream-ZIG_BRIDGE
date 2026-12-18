@@ -411,6 +411,10 @@ class LedgerKeys {
 /// rides in the schema descriptor.
 const WRITE_TIMEOUT_MS = 10_000;
 
+/// The window over which a fleet's devices re-create their tail consumers after a reconnect
+/// (libzb `reconnect_spread_ms`).
+const RECONNECT_SPREAD_MS = 10_000;
+
 /// Watch a KV bucket through a plain pull consumer instead of `kv.watch()` — the
 /// ordered-push consumer `kv.watch()` uses leaks a consumer per reset under this
 /// server's grant set (NOTES.md §1.14). Same semantics the callers rely on:
@@ -1589,7 +1593,12 @@ export class ZeBridge {
                 if (this.resyncing) continue;
                 this.resyncing = true;
                 this.appendLog('SYS', 'NATS reconnected — scheduling outbox recovery and re-syncing streams', 'INFO');
-                void this.subscribeStreams().catch(() => {}).finally(() => { this.resyncing = false; });
+                // The re-sync re-creates every tail consumer, after a random part of the spread
+                // (libzb `reconnectHold`): a NATS restart forgets them all, and a fleet that asks
+                // at once times out on the JetStream API. The old tails deliver meanwhile.
+                const hold = Math.floor(Math.random() * RECONNECT_SPREAD_MS);
+                this.appendLog('SYS', `reconnected — consumers re-open in ${hold} ms (spread over ${RECONNECT_SPREAD_MS / 1000} s so a fleet does not ask NATS at once)`, 'INFO');
+                void new Promise((r) => setTimeout(r, hold)).then(() => this.subscribeStreams()).catch(() => {}).finally(() => { this.resyncing = false; });
               } else if (t === 'disconnect') {
                 this.naturallyConnected = false;
                 this.emitStatus('disconnected');
@@ -5745,6 +5754,9 @@ export class ZeBridge {
           if (!curIter) {
             attempt++;
             await new Promise((r) => setTimeout(r, 1000));
+            // A reconnect's re-sync is coming and re-opens this tail: opening it here as well
+            // doubled the consumers, all asked for at once.
+            while (this.resyncing && !superseded()) await new Promise((r) => setTimeout(r, 1000));
             if (superseded()) break;
             try {
               const resumeFrom = this.globalSyncState.seq[streamName] ?? 0;
@@ -5768,7 +5780,8 @@ export class ZeBridge {
               this.appendLog('SYS', `${streamName}: tail recreated (attempt ${attempt}) from seq ${resumeFrom}, ${curPending ?? '?'} pending`, 'WARNING');
             } catch (e) {
               this.appendLog('SYS', `${streamName}: tail recreate failed (${e}) — retrying`, 'ERROR');
-              await new Promise((r) => setTimeout(r, 4000));
+              // 2–6 s at random: tails that failed together must not retry together.
+              await new Promise((r) => setTimeout(r, 2000 + Math.random() * 4000));
               continue;
             }
           }
