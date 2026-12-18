@@ -417,6 +417,7 @@ What an outage of one component does in the production layout (the [Compose](dep
 | Bridge      | PostgreSQL changes stop reaching clients; mutation execution and generation building pause.                                                                            |
 | Admission   | New mutations cannot enter the queue; clients keep them locally and retry.                                                                                             |
 | Sweeper     | Cleanup pauses; storage pressure grows with the length of the outage.                                                                                                  |
+| PostgreSQL  | Changes and mutation execution pause; the bridge and admission stay up and reconnect, the bridge resumes from its replication slot; clients keep their writes locally. |
 | Hub NATS    | Hub CDC and mutation transport stop. Leaves can serve cached seeds and reachable regional responders, within the trust-staleness policy ([LEAF_NODES](LEAF_NODES.md)). |
 
 Supervision, backups, rebuilding the hub on another machine, and what automatic failover would need: [A supported deployment](OPERATIONS.md#a-supported-deployment). Leaves add seeding capacity, not hub availability.
