@@ -10830,6 +10830,9 @@ fn orderTestClient(a: std.mem.Allocator, path: [:0]const u8, conn: *@import("nat
     cl.hold_until_ms = 0;
     cl.outbox_next_check_ms = 0;
     cl.outbox_retry_on_reconnect = false;
+    cl.reopen_epoch = null;
+    cl.reopen_after_ms = 0;
+    cl.msg_check_off = false;
     cl.states.getPtr("p").?.ordering = 1;
     return cl;
 }
