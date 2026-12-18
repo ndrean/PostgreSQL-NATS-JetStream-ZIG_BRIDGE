@@ -582,6 +582,8 @@ pub const SyncClient = struct {
     schema_kv: ?@import("nats").KV = null,
     /// §10df: a descriptor arrived with a higher seed_epoch — seed on the next poll.
     reseed_pending: bool = false,
+    /// `messageIdAt` was refused or unanswered: not asked again before the next pass.
+    msg_check_off: bool = false,
     /// Reconciliation of `indeterminate` writes (PROTOCOL §7.4c): the CDC routes rewound
     /// for an authoritative reseed from the hub. Not tailed until a gap heal resumes them.
     /// Rebuilt from `_zbz_reconcile` on the first pass. Keys live in the client arena.
@@ -1135,6 +1137,7 @@ pub const SyncClient = struct {
         const own = self.streamFacts(own_stream) catch return .{ .no = try std.fmt.allocPrint(a, "{s} cannot be read", .{own_stream}) };
         if (created.len == 0 or own.created.len == 0 or !std.mem.eql(u8, created, own.created)) return .{ .no = try std.fmt.allocPrint(a, "its cut on {s} was taken on another incarnation of the stream, or one that cannot be told", .{own_stream}) };
         if (own_cut + 1 < @as(i64, @intCast(own.first_seq))) return .{ .no = try std.fmt.allocPrint(a, "{s} no longer holds the events after its cut {d}", .{ own_stream, own_cut }) };
+        if (self.cutRewritten(a, own_stream, own_cut, @intCast(own.first_seq), manText(man, "cutoff_id"))) return .{ .no = try std.fmt.allocPrint(a, "{s} holds another message at its cut {d}", .{ own_stream, own_cut }) };
         var shared_stream: []const u8 = "";
         var shared_cut: ?i64 = null;
         if (man.object.get("shared_cutoff_seq")) |sv| if (sv == .integer and sv.integer >= 0) {
@@ -1143,6 +1146,7 @@ pub const SyncClient = struct {
             const sf = self.streamFacts(shared_stream) catch return .{ .no = try std.fmt.allocPrint(a, "{s} cannot be read", .{shared_stream}) };
             if (shared_stream.len == 0 or screated.len == 0 or sf.created.len == 0 or !std.mem.eql(u8, screated, sf.created)) return .{ .no = try std.fmt.allocPrint(a, "its shared cut on {s} cannot be proven replayable", .{shared_stream}) };
             if (sv.integer + 1 < @as(i64, @intCast(sf.first_seq))) return .{ .no = try std.fmt.allocPrint(a, "{s} no longer holds the events after its shared cut {d}", .{ shared_stream, sv.integer }) };
+            if (self.cutRewritten(a, shared_stream, sv.integer, @intCast(sf.first_seq), manText(man, "shared_cutoff_id"))) return .{ .no = try std.fmt.allocPrint(a, "{s} holds another message at its shared cut {d}", .{ shared_stream, sv.integer }) };
             shared_cut = sv.integer;
         };
         const plan = core.planFromManifest(a, man, null) catch return .{ .no = "its plan cannot be read" };
@@ -2143,18 +2147,44 @@ pub const SyncClient = struct {
         return if (v == .string) .{ .text = v.string } else .null;
     }
 
-    /// Is the message at `seq` still the one this client applied? False when NATS answers with another
-    /// message or none. Null when it cannot tell (no id recorded, a hub without the grant, no answer):
-    /// the check is then skipped, never failed.
+    /// The `Nats-Msg-Id` at `seq`: "" when the stream holds no message there, null when it cannot be told
+    /// (the read refused or unanswered). A refused read costs a whole request timeout, so the first one
+    /// turns the check off until the next pass, and says so: a hub without the grant must not look healthy.
+    fn messageIdAt(self: *SyncClient, a: std.mem.Allocator, stream: []const u8, seq: u64) ?[]const u8 {
+        if (self.msg_check_off) return null;
+        const m = self.t.msgAt(stream, seq) catch |err| {
+            self.msg_check_off = true;
+            log.warn("{s}: the message at {d} cannot be read ({s}) — a stream NATS rewrote after a power loss would go unnoticed; the hub's client grants may need bridge --init-nats --update", .{ stream, seq, @errorName(err) });
+            return null;
+        } orelse return "";
+        defer m.deinit();
+        return a.dupe(u8, m.headerGet("Nats-Msg-Id") orelse return null) catch null;
+    }
+
+    /// Is the message at the position still the one this client applied, or was seeded at? Null when it
+    /// cannot tell: the check is then skipped, never failed.
     fn sameMessageAt(self: *SyncClient, a: std.mem.Allocator, stream: []const u8, seq: u64) ?bool {
         const want = (self.storedId(a, stream, seq) catch return null) orelse return null;
-        const m = self.t.msgAt(stream, seq) catch |err| {
-            log.debug("{s}: the message at {d} could not be checked ({s})", .{ stream, seq, @errorName(err) });
-            return null;
-        } orelse return false;
-        defer m.deinit();
-        const got = m.headerGet("Nats-Msg-Id") orelse return null;
-        return std.mem.eql(u8, got, want);
+        return std.mem.eql(u8, self.messageIdAt(a, stream, seq) orelse return null, want);
+    }
+
+    /// Does the stream hold another message, or none, where a chain was cut? Such a chain must not be
+    /// seeded: its cut is a number of the stream as it was before NATS lost its end, and the events
+    /// written since under the numbers up to it would be skipped. False when it cannot be told.
+    fn cutRewritten(self: *SyncClient, a: std.mem.Allocator, stream: []const u8, cut: i64, first: i64, id: storage.Value) bool {
+        if (id != .text or cut < 1 or cut < first) return false; // pruned: the splice test's case
+        const got = self.messageIdAt(a, stream, @intCast(cut)) orelse return false;
+        return !std.mem.eql(u8, got, id.text);
+    }
+
+    /// The position moves to `to` with no message applied: an idle tail at the stream's end, over other
+    /// tables' messages. It takes the id of the message there, or it could not be checked later; with no
+    /// message there any more, it stays.
+    fn advanceIdle(self: *SyncClient, stream: []const u8, to: u64) !void {
+        var qa = std.heap.ArenaAllocator.init(self.a);
+        defer qa.deinit();
+        const id = self.messageIdAt(qa.allocator(), stream, to) orelse return self.persistSeq(stream, to);
+        if (id.len > 0) try self.persistSeqId(stream, to, id);
     }
 
     /// §10jc: the stream's `Flow`.
@@ -2233,6 +2263,7 @@ pub const SyncClient = struct {
 
     pub fn gapAndSeed(self: *SyncClient, report_a: ?std.mem.Allocator, seeded_map: ?*std.array_hash_map.String(void)) !void {
         try self.ensureJointRestored();
+        self.msg_check_off = false;
         self.healed_routes.clearRetainingCapacity();
         var ca = std.heap.ArenaAllocator.init(self.a);
         defer ca.deinit();
@@ -3216,6 +3247,12 @@ pub const SyncClient = struct {
                     self.reseed_pending = true;
                     return;
                 }
+                if (gate_seq == cutoff_seq and self.cutRewritten(a, cdc_stream, cutoff_seq, first, manText(man, "cutoff_id"))) {
+                    if (from_seed) return error.SeedStale; // a leaf keeps the manifest its hub lost
+                    log.warn("{s}: chain g{d} was cut at {d} on {s}, where NATS now holds another message — waiting for the producer's next generation", .{ table, if (man.object.get("gen")) |v| v.integer else 0, cutoff_seq, cdc_stream });
+                    self.reseed_pending = true;
+                    return;
+                }
                 own_replayable = gate_seq == cutoff_seq and man_created.len > 0 and info.created.len > 0;
                 own_last = last;
             } else |_| {}
@@ -3245,6 +3282,12 @@ pub const SyncClient = struct {
                     if (sv.integer + 1 < first) {
                         if (from_seed) return error.SeedStale;
                         log.warn("{s}: chain g{d} predates {s} (shared cut {d} < first {d}) — its open-tenant rows between are gone; waiting for the producer's next generation", .{ table, if (man.object.get("gen")) |v| v.integer else 0, sstream, sv.integer, first });
+                        self.reseed_pending = true;
+                        return;
+                    }
+                    if (self.cutRewritten(a, sstream, sv.integer, first, manText(man, "shared_cutoff_id"))) {
+                        if (from_seed) return error.SeedStale;
+                        log.warn("{s}: chain g{d} was cut at {d} on {s}, where NATS now holds another message — waiting for the producer's next generation", .{ table, if (man.object.get("gen")) |v| v.integer else 0, sv.integer, sstream });
                         self.reseed_pending = true;
                         return;
                     }
@@ -4125,10 +4168,10 @@ pub const SyncClient = struct {
     }
 
     /// A stream read that may succeed later by itself: the stream not created yet, the
-    /// server busy or briefly unreachable, the stream at its consumer cap.
+    /// server busy or briefly unreachable, the stream at its consumer cap, or one the next gap rule heals.
     fn transientStreamError(err: anyerror) bool {
         return switch (err) {
-            error.StreamNotFound, error.Timeout, error.NoResponders, error.MaximumConsumersLimit => true,
+            error.StreamNotFound, error.Timeout, error.NoResponders, error.MaximumConsumersLimit, error.StreamRewritten => true,
             else => false,
         };
     }
@@ -4473,7 +4516,7 @@ pub const SyncClient = struct {
                         log.warn("{s}: drain idle with deliveries unacknowledged on {s} — lost in transit; recreating the consumer from position {d}", .{ stream, sub.consumer_info.value.name, try self.storedSeq(stream) });
                         gap_reopens += 1;
                         self.resetFlow(stream);
-                        const fresh = try self.openConsumer(stream, 30 * std.time.ns_per_s, null);
+                        const fresh = try self.openChecked(stream, 30 * std.time.ns_per_s, null);
                         sub.deinit();
                         sub = fresh;
                         caught_up = nothingPending(sub);
@@ -4484,7 +4527,7 @@ pub const SyncClient = struct {
                 error.ConsumerSequenceMismatch, error.NoResponders => {
                     if (reopened) return err;
                     reopened = true;
-                    const fresh = try self.openConsumer(stream, 30 * std.time.ns_per_s, null);
+                    const fresh = try self.openChecked(stream, 30 * std.time.ns_per_s, null);
                     sub.deinit();
                     sub = fresh;
                     caught_up = nothingPending(sub);
@@ -4536,7 +4579,7 @@ pub const SyncClient = struct {
                 log.warn("{s}: recreating the drain's consumer from position {d} after a lost delivery", .{ stream, try self.storedSeq(stream) });
                 gap_reopens += 1;
                 self.resetFlow(stream);
-                const fresh = try self.openConsumer(stream, 30 * std.time.ns_per_s, null);
+                const fresh = try self.openChecked(stream, 30 * std.time.ns_per_s, null);
                 sub.deinit();
                 sub = fresh;
                 caught_up = nothingPending(sub);
@@ -4544,7 +4587,7 @@ pub const SyncClient = struct {
         }
         const at = try self.storedSeq(stream);
         const to = self.caughtUpTo(stream, sub.consumer_info.value.name, at);
-        if (to > at) try self.persistSeq(stream, to);
+        if (to > at) try self.advanceIdle(stream, to);
         log.info("{s}: drained to seq {d}", .{ stream, @max(to, at) });
         return false;
     }
@@ -4899,6 +4942,13 @@ pub const SyncClient = struct {
     /// any, is closed — a consumer that cannot be re-opened would otherwise be handed
     /// to every fetch again.
     fn markDark(self: *SyncClient, stream: []const u8, err: anyerror) void {
+        if (err == error.StreamRewritten) {
+            // Readable, and not to be read from here: the next poll's gap rule resets the position and
+            // seeds, then a tail opens. It skips a dark stream, so this one is not.
+            _ = self.dark.fetchOrderedRemove(stream);
+            self.reseed_pending = true;
+            return self.dropTail(stream);
+        }
         const now = nowMillis();
         if (self.dark.getPtr(stream)) |d| {
             d.backoff_ms = @min(d.backoff_ms * 2, dark_backoff_max_ms);
@@ -4942,13 +4992,33 @@ pub const SyncClient = struct {
         return out.items;
     }
 
+    /// A consumer at the stored position, once NATS still holds the message applied there. The gap rule
+    /// asks the same at a reconnect, but a hub can lose its last writes with this connection up: behind a
+    /// leaf only the consumers vanish, and one opened at the old position skips what took the lost
+    /// sequence numbers (nats_power_loss.py run_leaf). Asked AFTER the consumer opened: the hub answers
+    /// by then, so a hub still starting is not a skipped check.
+    fn openChecked(self: *SyncClient, stream: []const u8, inactive_ns: u64, shared: ?*@import("nats").PullInbox) !*@import("nats").PullSubscription {
+        const sub = try self.openConsumer(stream, inactive_ns, shared);
+        errdefer sub.deinit();
+        const at = try self.storedSeq(stream);
+        if (at == 0) return sub;
+        var qa = std.heap.ArenaAllocator.init(self.a);
+        defer qa.deinit();
+        self.msg_check_off = false;
+        if ((self.sameMessageAt(qa.allocator(), stream, at) orelse true) == false) {
+            log.warn("{s}: stream rewritten under an open connection (the message at position {d} is not the one applied) — healing from the chain", .{ stream, at });
+            return error.StreamRewritten;
+        }
+        return sub;
+    }
+
     fn tailFor(self: *SyncClient, stream: []const u8) !*Tail {
         if (self.frontier_parked.contains(stream)) return error.FrontiersParked;
         if (self.joint_parked.contains(stream)) return error.FrontiersParked; // a joint fence still has participants to replace
         for (self.tails.items) |*t| {
             if (std.mem.eql(u8, t.stream, stream)) return t;
         }
-        const sub = try self.openConsumer(stream, tail_inactive_ns, try self.tailInbox());
+        const sub = try self.openChecked(stream, tail_inactive_ns, try self.tailInbox());
         errdefer sub.deinit();
         try self.tails.append(self.aa(), .{ .stream = stream, .sub = sub, .delivered_ms = nowMillis() });
         return &self.tails.items[self.tails.items.len - 1];
@@ -4965,7 +5035,7 @@ pub const SyncClient = struct {
         // §10cp/§10cq, measured as one Timeout then 154 refusals while verdicts kept
         // flowing on the same connection. The old consumer needs no explicit delete:
         // the server reaps it via inactive_threshold.
-        const fresh = try self.openConsumer(t.stream, tail_inactive_ns, try self.tailInbox());
+        const fresh = try self.openChecked(t.stream, tail_inactive_ns, try self.tailInbox());
         t.sub.deinit();
         t.sub = fresh;
         t.delivered_ms = nowMillis();
@@ -5405,7 +5475,7 @@ pub const SyncClient = struct {
                 tl.watch_ms = now;
                 const pos = try self.storedSeq(stream);
                 switch (self.tailHealth(stream, tl.sub.consumer_info.value.name, pos, now - tl.delivered_ms)) {
-                    .fine => |to| if (to > pos) try self.persistSeq(stream, to),
+                    .fine => |to| if (to > pos) try self.advanceIdle(stream, to),
                     .deaf => |pending| {
                         log.warn("{s}: tail deaf — {d} message(s) pending on the server for {s}, nothing delivered for {d} s (position {d}); reopening", .{ stream, pending, tl.sub.consumer_info.value.name, @divTrunc(now - tl.delivered_ms, 1000), pos });
                         self.reopenTail(tl) catch |e| self.markDark(stream, e);

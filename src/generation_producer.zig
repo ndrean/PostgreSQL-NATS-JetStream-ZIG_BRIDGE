@@ -1526,6 +1526,10 @@ pub const GenerationProducer = struct {
         // dropped. The recorded generations live in another server's object store, so a
         // delta on top of them would point at nothing: the next cut is a full.
         var chain_absent = false;
+        // The manifest survived a NATS power loss and the CDC message its cut names did not (each stream
+        // flushes on its own timer): clients refuse it, and an unchanged table would never get another.
+        // A full: the chain's objects, flushed on a third timer, may be gone too.
+        var cut_rewritten = false;
         var prev_shared_cut: i64 = -1;
         const prev_cut: i64 = blk: {
             if (last_gen == 0) break :blk -1;
@@ -1549,11 +1553,18 @@ pub const GenerationProducer = struct {
             if (man.object.get("shared_cutoff_seq")) |v| if (v == .integer) {
                 prev_shared_cut = v.integer;
             };
+            cut_rewritten = cutRewritten(js, man, "cutoff", "", stream_created, stream_first) or
+                cutRewritten(js, man, "shared_cutoff", "shared_", shared_created, shared_first);
             break :blk if (man.object.get("cutoff_seq")) |v| (if (v == .integer) v.integer else -1) else -1;
         };
         if (chain_absent) {
             log.info("🧬 '{s}'/'{s}': g{d} is recorded in PostgreSQL but this NATS holds no manifest for it (a new NATS on the same slot, an older one, or a dropped bucket) — forcing a full", .{ tenant, table, last_gen });
             build_full = true;
+        }
+        if (cut_rewritten) {
+            log.warn("🧬 '{s}'/'{s}': chain g{d}'s cut names a message NATS no longer holds there (acknowledged writes lost, their sequence numbers reused) — forcing a full", .{ tenant, table, last_gen });
+            build_full = true;
+            chain_absent = true; // the same path: nothing recorded can be built on
         }
         // §10lw: the same on the shared route — a returning client of a tenant table must
         // splice on CDC_PUBLIC too. A chain cut before the field existed (prev -1) on a
@@ -2819,6 +2830,24 @@ fn cutMsgId(alloc: std.mem.Allocator, js: *nats.JetStream, stream: []const u8, s
     };
     defer m.deinit();
     return alloc.dupe(u8, m.headerGet("Nats-Msg-Id") orelse return null) catch null;
+}
+
+/// Does NATS hold another message, or none, where a manifest was cut? False when that cannot be told: no id
+/// in the manifest, another incarnation, a cut the stream pruned (the fall-off rule's case), no answer.
+fn cutRewritten(js: *nats.JetStream, man: std.json.Value, comptime cut: []const u8, comptime route: []const u8, created: []const u8, first: u64) bool {
+    const Get = struct {
+        fn text(m: std.json.Value, key: []const u8) []const u8 {
+            const v = m.object.get(key) orelse return "";
+            return if (v == .string) v.string else "";
+        }
+    };
+    const id = Get.text(man, cut ++ "_id");
+    const seq = man.object.get(cut ++ "_seq") orelse return false;
+    if (id.len == 0 or seq != .integer or seq.integer < 1 or seq.integer < first) return false;
+    if (!std.mem.eql(u8, Get.text(man, route ++ "cdc_stream_created"), created)) return false;
+    const m = js.getMsg(Get.text(man, route ++ "cdc_stream"), .{ .seq = @intCast(seq.integer) }) catch |err| return err == error.MessageNotFound;
+    defer m.deinit();
+    return !std.mem.eql(u8, m.headerGet("Nats-Msg-Id") orelse return false, id);
 }
 
 /// `"<name>":"<id>",` for the manifest, or nothing. Escaped: the id can carry a table's name.

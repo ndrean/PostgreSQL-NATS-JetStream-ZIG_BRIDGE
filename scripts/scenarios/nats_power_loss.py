@@ -15,9 +15,11 @@ through the restart, so it reconnects only once the stream has grown back past i
 only the message at that position tells the rewrite: `stream rewritten`), offline (stopped before the window, back after the restart: it never saw
 the lost rows), and fresh (first connection after the loss). The contract: each equals PostgreSQL.
 
-A second stack plays a fourth kind, seeded: its position is the cut of a chain built inside the lost
-window, and it applied no message, so it compares the id the manifest gives for the message at the cut.
-`run` or `run_just_seeded` as the argument plays one of the two.
+More stacks play the positions and cuts that no applied message vouches for: `run_just_seeded` (the
+position is a chain's cut), `run_other_table` (an idle client moved to the stream's end over a table it
+does not follow) and `run_stale_manifest` (the manifest survived, the messages up to its cut did not).
+`run_leaf`: the clients are connected to a seeding leaf that stays up, so no reconnect tells them.
+A part's name as the argument plays it alone.
 
 Needs psql and nats-server, a ReleaseFast bridge and libzb, and a PostgreSQL superuser at
 127.0.0.1:${ZB_TEST_PG_PORT:-5432}. Private stack.
@@ -26,7 +28,7 @@ import asyncio, os, pathlib, shutil, signal, sys, tempfile, threading, time
 
 import zb  # noqa: F401  (environment checks)
 import recreate_recovery as rr
-from recreate_recovery import T, Client, Js, Stack, TsClient, check
+from recreate_recovery import T, T2, Client, Js, Stack, TsClient, check
 
 LOSS_S = float(os.environ.get("ZB_LOSS_S", "3"))   # seconds of acknowledged writes NATS loses
 
@@ -200,8 +202,193 @@ async def run_just_seeded(tmp):
         s.stop()
 
 
+def want_of(s, table):
+    return dict(l.split("|", 1) for l in s.sql(f"SELECT id, note FROM {table} WHERE tenant_id = 't_a'").splitlines())
+
+
+def freeze_copy(s, store, snap, nats="nats"):
+    """What NATS has on disk at its last fsync."""
+    n = s.procs[nats]
+    n.send_signal(signal.SIGSTOP)
+    try: shutil.copytree(store, snap)
+    finally: n.send_signal(signal.SIGCONT)
+
+
+async def lose_and_regrow(s, tmp, bridge, store, snap, past, only="", nats="nats", conf=None):
+    """Bridge and NATS die, the store goes back to `snap` (only the streams named `only`*, when given: each
+    stream flushes on its own timer), both restart, and spaced writes carry CDC_t_a past `past`."""
+    for label in (bridge, nats):
+        p = s.procs.pop(label); p.kill(); p.wait()
+    if only:
+        for old in snap.glob(f"**/streams/{only}*"):
+            live = store / old.relative_to(snap)
+            shutil.rmtree(live); shutil.copytree(old, live)
+    else:
+        shutil.rmtree(store); shutil.copytree(snap, store)
+    s.spawn(nats, ["nats-server", "-c", str(conf or tmp / f"{s.name}.conf")], dict(os.environ))
+    s.wait_log(nats, "Server is ready")
+    s.bridge_up()
+    js = await Js().open(s)
+    back = (await js.stream("CDC_t_a")).get("last", 0)
+    for g in range(40):
+        s.sql(f"INSERT INTO {T} (id, tenant_id, note) VALUES ('after-{g}', 't_a', 'after')")
+        await asyncio.sleep(0.2)
+    last = (await js.stream("CDC_t_a")).get("last", 0)
+    await js.close()
+    check(f"the stream fell back, then grew past {past} ({back} at the restart, {last} now)", back < past < last)
+
+
+async def equal(clients, s, budget=60):
+    final = want_of(s, T)
+    for name, c in clients:
+        secs = await until(lambda: c.rows() == final, budget)
+        missing = sorted(set(final) - set(c.rows() or {}))
+        check(f"{name}: the replica equals PostgreSQL ({secs} s; {len(missing)} row(s) missing{': ' + ', '.join(missing[:5]) if missing else ''})", secs is not None)
+        for line in c.text().splitlines():
+            if any(w in line for w in ("gap", "reset", "predates", "rewritten", "fence")): print(f"    {name}: {line[:170]}")
+
+
+async def run_other_table(tmp):
+    """The clients follow one table; the lost window holds only another's writes. Idle, they move their
+    position to the stream's end, over messages they were never sent."""
+    s = Stack(tmp, "po", 20, {"CONFIRM_HOLD_MS": "120000", "CDC_MAX_AGE_SECONDS": "3600"}, int(os.environ.get("ZB_TEST_PG_PORT", "5432")))
+    store, snap = tmp / f"{s.name}-js", tmp / "js-at-last-fsync"
+    try:
+        s.start({"dev-a": "t_a"})
+        s.create_table({"t_a": 50}, "a")
+        s.sql(f"CREATE TABLE public.{T2} (id text PRIMARY KEY, tenant_id text NOT NULL, note text, updated_at timestamptz NOT NULL DEFAULT now(), deleted_at timestamptz);"
+              f"SELECT count(*) FROM zebridge_enable('public.{T2}'::regclass, writable => true, tenant_col => 'tenant_id', version_col => 'updated_at', tombstone_col => 'deleted_at', publication => 'rr_pub', dry_run => false);")
+        bridge = s.bridge_up()
+        js = await Js().open(s)
+        check("the tenant mapping is published", await js.tenants_ready(s.creds))
+        clients = [("libzb-one-table", Client(s, "libzb-one-table", "dev-a", "t_a")), ("ts-one-table", TsClient(s, "ts-one-table", "dev-a", "t_a"))]
+        first = want_of(s, T)
+        for name, c in clients:
+            c.start()
+            check(f"{name}: seeded ({await until(lambda: c.rows() == first, 60)} s)", c.rows() == first)
+        s.sql(f"INSERT INTO {T} (id, tenant_id, note) VALUES ('kept', 't_a', 'kept')")
+        for _, c in clients: await until(lambda: "kept" in (c.rows() or {}), 20)
+        freeze_copy(s, store, snap)
+        for i in range(20): s.sql(f"INSERT INTO {T2} (id, tenant_id, note) VALUES ('lost-{i}', 't_a', 'lost')")
+        await asyncio.sleep(1)
+        end = (await js.stream("CDC_t_a")).get("last", 0)
+        await js.close()
+        for name, c in clients:
+            secs = await until(lambda: c.position("CDC_t_a") == end, 90)
+            check(f"{name}: idle, its position moved to the stream's end over the other table's messages ({secs} s, {c.position('CDC_t_a')})", secs is not None)
+            c.stop()
+        await lose_and_regrow(s, tmp, bridge, store, snap, end)
+        for _, c in clients: c.start()
+        await equal(clients, s)
+    finally:
+        s.stop()
+
+
+async def run_stale_manifest(tmp):
+    """NATS lost the end of the CDC stream but kept a manifest cut there: each stream flushes on its own
+    timer, and a leaf's mirror keeps what the hub lost. A client that seeds from it must not read on."""
+    s = Stack(tmp, "pm", 25, {"CONFIRM_HOLD_MS": "120000", "CDC_MAX_AGE_SECONDS": "3600"}, int(os.environ.get("ZB_TEST_PG_PORT", "5432")))
+    store, snap = tmp / f"{s.name}-js", tmp / "js-at-last-fsync"
+    try:
+        s.start({"dev-a": "t_a"})
+        s.create_table({"t_a": 50}, "a")
+        bridge = s.bridge_up()
+        js = await Js().open(s)
+        check("the tenant mapping is published", await js.tenants_ready(s.creds))
+        t0 = time.monotonic()
+        while not await js.manifest("t_a") and time.monotonic() - t0 < 60: await asyncio.sleep(0.25)
+        s.sql(f"INSERT INTO {T} (id, tenant_id, note) VALUES ('kept', 't_a', 'kept')")
+        await asyncio.sleep(1)
+        freeze_copy(s, store, snap)
+        for i in range(20): s.sql(f"INSERT INTO {T} (id, tenant_id, note) VALUES ('lost-{i}', 't_a', 'lost')")
+        await asyncio.sleep(1)
+        end, cut, t0 = (await js.stream("CDC_t_a")).get("last", 0), -1, time.monotonic()
+        while cut != end and time.monotonic() - t0 < 60:
+            cut = ((await js.manifest("t_a")) or {}).get("cutoff_seq", -1)
+            await asyncio.sleep(0.25)
+        check(f"a chain was cut at the end of the lost window (cut {cut}, stream at {end})", cut == end)
+        await js.close()
+        await lose_and_regrow(s, tmp, bridge, store, snap, cut, only="CDC_")
+        js = await Js().open(s)
+        now = ((await js.manifest("t_a")) or {}).get("cutoff_seq", -1)
+        await js.close()
+        print(f"  the manifest the fresh clients read: cut {now} ({'the lost one' if now == cut else 'a new one'})")
+        clients = [("libzb-after", Client(s, "libzb-after", "dev-a", "t_a")), ("ts-after", TsClient(s, "ts-after", "dev-a", "t_a"))]
+        for _, c in clients: c.start()
+        await equal(clients, s, 90)
+    finally:
+        s.stop()
+
+
+async def run_leaf(tmp):
+    """The hub loses its last writes; a seeding leaf, up throughout, keeps its copies of them: the
+    manifest, cut in the lost window, and the objects. The clients connect to the leaf."""
+    from leaf_fence import LeafClient, LeafStack, LeafTsClient
+    s = LeafStack(tmp, "pf", 25, {"CONFIRM_HOLD_MS": "120000", "CDC_MAX_AGE_SECONDS": "3600"})
+    store, snap = None, tmp / "js-at-last-fsync"
+    try:
+        s.start({"dev-a": "t_a"})
+        store = tmp / f"{s.name}-hub-js"
+        s.create_table({"t_a": 50}, "a")
+        bridge = s.bridge_up()
+        js = await Js().open(s)
+        check("the tenant mapping is published", await js.tenants_ready(s.creds))
+
+        async def same_cut(want=None, budget=90):
+            """The leaf's manifest is the hub's (cut at `want`, when given)."""
+            t0, hub, leaf = time.monotonic(), {}, {}
+            while time.monotonic() - t0 < budget:
+                hub, leaf = await js.manifest("t_a") or {}, await s.leaf_manifest("t_a") or {}
+                if hub and hub == leaf and (want is None or hub["cutoff_seq"] == want): return round(time.monotonic() - t0, 1)
+                await asyncio.sleep(0.5)
+            print(f"  hub g{hub.get('gen')} cut {hub.get('cutoff_seq')}, leaf g{leaf.get('gen')} cut {leaf.get('cutoff_seq')}")
+
+        t0 = time.monotonic()
+        while not await js.manifest("t_a") and time.monotonic() - t0 < 60: await asyncio.sleep(0.25)
+        await asyncio.sleep(2)   # the open tenant's chain too: the leaf mirrors both buckets
+        await s.caches(["t_a"])
+        check("the leaf holds the hub's manifest", await same_cut() is not None)
+        online = [("libzb-leaf-online", LeafClient(s, "libzb-leaf-online", "dev-a", "t_a")), ("ts-leaf-online", LeafTsClient(s, "ts-leaf-online", "dev-a", "t_a"))]
+        first = want_of(s, T)
+        for name, c in online:
+            c.start()
+            check(f"{name}: seeded through the leaf ({await until(lambda: c.rows() == first, 60)} s)", c.rows() == first)
+        s.sql(f"INSERT INTO {T} (id, tenant_id, note) VALUES ('kept', 't_a', 'kept')")
+        await asyncio.sleep(1)
+        freeze_copy(s, store, snap, "hub")
+        for i in range(20): s.sql(f"INSERT INTO {T} (id, tenant_id, note) VALUES ('lost-{i}', 't_a', 'lost')")
+        await asyncio.sleep(1)
+        end = (await js.stream("CDC_t_a")).get("last", 0)
+        check(f"a chain cut at the end of the lost window reached the leaf (cut {end})", await same_cut(end) is not None)
+        written = want_of(s, T)
+        for name, c in online: check(f"{name}: applied the rows about to be lost", await until(lambda: c.rows() == written, 20) is not None)
+        await js.close()
+        for _, c in online: c.p.send_signal(signal.SIGSTOP)
+        await lose_and_regrow(s, tmp, bridge, store, snap, end, nats="hub", conf=tmp / f"{s.name}-hub.conf")
+        js = await Js().open(s)
+        leaf = await s.leaf_manifest("t_a") or {}
+        check(f"the leaf still holds the lost manifest (cut {leaf.get('cutoff_seq')})", leaf.get("cutoff_seq") == end)
+        for _, c in online: c.p.send_signal(signal.SIGCONT)
+        fresh = [("libzb-leaf-fresh", LeafClient(s, "libzb-leaf-fresh", "dev-a", "t_a")), ("ts-leaf-fresh", LeafTsClient(s, "ts-leaf-fresh", "dev-a", "t_a"))]
+        for _, c in fresh: c.start()
+        await equal(online + fresh, s, 90)
+        # The leaf's mirrors stand past the hub's new end: do they follow it again?
+        for i in range(3):
+            s.sql(f"INSERT INTO {T} (id, tenant_id, note) VALUES ('round-{i}', 't_a', 'round')")   # an update of every row would repair, and hide, a missed one
+            await asyncio.sleep(s.cadence)
+        secs = await same_cut(budget=60)
+        check(f"three generations later the leaf holds the hub's manifest again ({secs} s)", secs is not None)
+        late = [("libzb-leaf-late", LeafClient(s, "libzb-leaf-late", "dev-a", "t_a")), ("ts-leaf-late", LeafTsClient(s, "ts-leaf-late", "dev-a", "t_a"))]
+        for _, c in late: c.start()
+        await equal(online + fresh + late, s, 90)
+        print(f"  late seed from: {'the leaf' if late[0][1].count('\"m\":\"chain\".*\"source\":\"seed\"') else 'the hub'}")
+        await js.close()
+    finally:
+        s.stop()
+
+
 if __name__ == "__main__":
-    for part in (run, run_just_seeded):
+    for part in (run, run_just_seeded, run_other_table, run_stale_manifest, run_leaf):
         if len(sys.argv) > 1 and sys.argv[1] != part.__name__: continue
         with tempfile.TemporaryDirectory(prefix="zb-pl-") as d:
             try: asyncio.run(part(pathlib.Path(d)))
