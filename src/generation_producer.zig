@@ -1489,6 +1489,7 @@ pub const GenerationProducer = struct {
                 break :blk .{ 0, name, 0, "" };
             }
         };
+        const cut_id = cutMsgId(alloc, js, cdc_stream, cutoff_seq);
         // §10lw: the SHARED cut. A tenant table's open-tenant rows ride CDC_PUBLIC (§10bq),
         // and this snapshot reads them too, so it proves CDC_PUBLIC up to ITS last
         // sequence, read here before the snapshot for the same reason as `cutoff_seq`.
@@ -1507,6 +1508,7 @@ pub const GenerationProducer = struct {
                 break :blk .{ 0, 0, "" };
             }
         };
+        const shared_cut_id = cutMsgId(alloc, js, self.topo.cdc_stream_public, shared_cut);
         // §10ei: the chain must OVERLAP the stream. A client that fell off the stream
         // seeds from the newest manifest and resumes at its cutoff_seq; when the stream
         // no longer holds that sequence (a size valve, a purge, an age under the floor
@@ -2040,11 +2042,11 @@ pub const GenerationProducer = struct {
         // message left, and never applied what had been pruned (the firehose at 50k,
         // libzb opened 30 s in: 2,065 messages, a hole in the replica).
         const seq_frag: []const u8 = if (stream_created.len > 0)
-            try std.fmt.allocPrint(alloc, "\"cutoff_seq\":{d},\"cdc_stream\":\"{s}\",\"cdc_stream_created\":\"{s}\",", .{ cutoff_seq, cdc_stream, stream_created })
+            try std.fmt.allocPrint(alloc, "\"cutoff_seq\":{d},\"cdc_stream\":\"{s}\",\"cdc_stream_created\":\"{s}\",{s}", .{ cutoff_seq, cdc_stream, stream_created, try cutIdField(alloc, "cutoff_id", cut_id) })
         else
             "";
         const shared_frag: []const u8 = if (shared_created.len > 0)
-            try std.fmt.allocPrint(alloc, "\"shared_cutoff_seq\":{d},\"shared_cdc_stream\":\"{s}\",\"shared_cdc_stream_created\":\"{s}\",", .{ shared_cut, self.topo.cdc_stream_public, shared_created })
+            try std.fmt.allocPrint(alloc, "\"shared_cutoff_seq\":{d},\"shared_cdc_stream\":\"{s}\",\"shared_cdc_stream_created\":\"{s}\",{s}", .{ shared_cut, self.topo.cdc_stream_public, shared_created, try cutIdField(alloc, "shared_cutoff_id", shared_cut_id) })
         else
             "";
         const gc_frag: []const u8 = if (gc_watermark.len > 0)
@@ -2804,6 +2806,33 @@ const mp = struct {
         try out.appendSlice(a, b);
     }
 };
+
+/// The `Nats-Msg-Id` of the message at a cut. A client seeded there has applied no message, so this is
+/// what it compares at its next connect: a stream NATS rewrote after a power loss holds another message at
+/// that sequence (nats_power_loss.py). Null when the cut names no message (empty stream, pruned) or NATS
+/// does not answer: the manifest then ships without it, and the client skips the check.
+fn cutMsgId(alloc: std.mem.Allocator, js: *nats.JetStream, stream: []const u8, seq: u64) ?[]const u8 {
+    if (seq == 0) return null;
+    const m = js.getMsg(stream, .{ .seq = seq }) catch |err| {
+        log.debug("🧬 {s}: no message id for the cut at {d} ({s})", .{ stream, seq, @errorName(err) });
+        return null;
+    };
+    defer m.deinit();
+    return alloc.dupe(u8, m.headerGet("Nats-Msg-Id") orelse return null) catch null;
+}
+
+/// `"<name>":"<id>",` for the manifest, or nothing. Escaped: the id can carry a table's name.
+fn cutIdField(alloc: std.mem.Allocator, name: []const u8, id: ?[]const u8) ![]const u8 {
+    return std.fmt.allocPrint(alloc, "\"{s}\":{f},", .{ name, std.json.fmt(id orelse return "", .{}) });
+}
+
+test "cutIdField: absent is nothing, a quote is escaped" {
+    const a = std.testing.allocator;
+    try std.testing.expectEqualStrings("", try cutIdField(a, "cutoff_id", null));
+    const f = try cutIdField(a, "cutoff_id", "0/1-odd\"name");
+    defer a.free(f);
+    try std.testing.expectEqualStrings("\"cutoff_id\":\"0/1-odd\\\"name\",", f);
+}
 
 test "forgetUnpublishedCuts: a dropped table's pairs leave the edge watch, a published table's stay" {
     const a = std.testing.allocator;

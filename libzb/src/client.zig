@@ -1708,6 +1708,10 @@ pub const SyncClient = struct {
         // `shared_seq`, the chain's cut on CDC_PUBLIC for a tenant table — what the seed
         // proved on the shared route its open-tenant rows ride; NULL: nothing proved there.
         try execDdl(&self.st, "CREATE TABLE IF NOT EXISTS _zbz_generations (tbl TEXT NOT NULL, tenant TEXT NOT NULL DEFAULT '', watermark TEXT, cutoff_lsn INTEGER, seed_epoch INTEGER NOT NULL DEFAULT 0, anchor_stream TEXT, anchor_seq INTEGER, shared_seq INTEGER, PRIMARY KEY (tbl, tenant))");
+        // The ids of the messages at the two cuts (the manifest's `cutoff_id`, `shared_cutoff_id`): a position
+        // taken from a cut has applied no message, and is checked against these (`storedId`).
+        execDdl(&self.st, "ALTER TABLE _zbz_generations ADD COLUMN anchor_id TEXT") catch {};
+        execDdl(&self.st, "ALTER TABLE _zbz_generations ADD COLUMN shared_id TEXT") catch {};
         // A fence between its PREPARE and its anchor's commit (the recovery model's §3):
         // a row here makes the next attempt a fence too, VERIFY and every route's proof
         // included — after PREPARE the cursor sits AT the cut, so "the full predates the
@@ -2121,17 +2125,29 @@ pub const SyncClient = struct {
         try self.frontiersPassed(stream, seq);
     }
 
-    fn storedId(self: *SyncClient, a: std.mem.Allocator, stream: []const u8) !?[]const u8 {
+    /// The id of the message at the position `seq`: the one applied there, else the one a seeded chain
+    /// was cut at (a fresh seed applied no message). Null when the position came from neither.
+    fn storedId(self: *SyncClient, a: std.mem.Allocator, stream: []const u8, seq: u64) !?[]const u8 {
         const rows = try self.st.query(a, "SELECT last_id FROM _zbz_stream_seq WHERE stream = ?", &.{.{ .text = stream }});
-        if (rows.len == 0 or rows[0][0] != .text) return null;
-        return rows[0][0].text;
+        if (rows.len > 0 and rows[0][0] == .text) return rows[0][0].text;
+        const at: storage.Value = .{ .integer = @intCast(seq) };
+        const own = try self.st.query(a, "SELECT anchor_id FROM _zbz_generations WHERE anchor_stream = ? AND anchor_seq = ? AND anchor_id IS NOT NULL LIMIT 1", &.{ .{ .text = stream }, at });
+        if (own.len > 0) return own[0][0].text;
+        if (!std.mem.eql(u8, stream, self.cdc_public)) return null;
+        const shared = try self.st.query(a, "SELECT shared_id FROM _zbz_generations WHERE shared_seq = ? AND shared_id IS NOT NULL LIMIT 1", &.{at});
+        return if (shared.len > 0) shared[0][0].text else null;
+    }
+
+    fn manText(man: Value, key: []const u8) storage.Value {
+        const v = man.object.get(key) orelse return .null;
+        return if (v == .string) .{ .text = v.string } else .null;
     }
 
     /// Is the message at `seq` still the one this client applied? False when NATS answers with another
     /// message or none. Null when it cannot tell (no id recorded, a hub without the grant, no answer):
     /// the check is then skipped, never failed.
     fn sameMessageAt(self: *SyncClient, a: std.mem.Allocator, stream: []const u8, seq: u64) ?bool {
-        const want = (self.storedId(a, stream) catch return null) orelse return null;
+        const want = (self.storedId(a, stream, seq) catch return null) orelse return null;
         const m = self.t.msgAt(stream, seq) catch |err| {
             log.debug("{s}: the message at {d} could not be checked ({s})", .{ stream, seq, @errorName(err) });
             return null;
@@ -3635,7 +3651,7 @@ pub const SyncClient = struct {
             stamp: ?i64,
             fn apply(cx: @This(), s: *storage.Storage) !void {
                 if (cx.stamp) |n| try installStamp(s, cx.a, cx.key[0], cx.key[1], n);
-                _ = try s.query(cx.a, "INSERT INTO _zbz_generations (tbl, tenant, watermark, cutoff_lsn, seed_epoch, anchor_stream, anchor_seq, shared_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(tbl, tenant) DO UPDATE SET watermark = excluded.watermark, cutoff_lsn = excluded.cutoff_lsn, seed_epoch = excluded.seed_epoch, anchor_stream = excluded.anchor_stream, anchor_seq = excluded.anchor_seq, shared_seq = excluded.shared_seq", cx.args);
+                _ = try s.query(cx.a, "INSERT INTO _zbz_generations (tbl, tenant, watermark, cutoff_lsn, seed_epoch, anchor_stream, anchor_seq, shared_seq, anchor_id, shared_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(tbl, tenant) DO UPDATE SET watermark = excluded.watermark, cutoff_lsn = excluded.cutoff_lsn, seed_epoch = excluded.seed_epoch, anchor_stream = excluded.anchor_stream, anchor_seq = excluded.anchor_seq, shared_seq = excluded.shared_seq, anchor_id = excluded.anchor_id, shared_id = excluded.shared_id", cx.args);
                 _ = try s.query(cx.a, "DELETE FROM _zbz_fence WHERE tbl = ? AND tenant = ?", cx.key);
                 _ = try s.query(cx.a, "DELETE FROM _zbz_joint_done WHERE tbl = ? AND tenant = ?", cx.key);
                 if (cx.drop_frontier) _ = try s.query(cx.a, "DELETE FROM _zbz_frontier WHERE tbl = ?", &.{cx.key[0]});
@@ -3660,7 +3676,7 @@ pub const SyncClient = struct {
             .routes = verified.items,
             .lapsed = lapsed,
             .a = a,
-            .args = &.{ .{ .text = table }, .{ .text = tenant }, .{ .text = cv }, .{ .integer = seed_lsn }, .{ .integer = st.seed_epoch }, .{ .text = cdc_stream }, .{ .integer = anchor_seq }, if (shared_seq) |q| .{ .integer = q } else .null },
+            .args = &.{ .{ .text = table }, .{ .text = tenant }, .{ .text = cv }, .{ .integer = seed_lsn }, .{ .integer = st.seed_epoch }, .{ .text = cdc_stream }, .{ .integer = anchor_seq }, if (shared_seq) |q| .{ .integer = q } else .null, manText(man, "cutoff_id"), manText(man, "shared_cutoff_id") },
             .key = &.{ .{ .text = table }, .{ .text = tenant } },
             .stamp = if (man.object.get("incarnation")) |v| (if (v == .integer and v.integer >= 1) v.integer else null) else null,
         }, Commit.apply);

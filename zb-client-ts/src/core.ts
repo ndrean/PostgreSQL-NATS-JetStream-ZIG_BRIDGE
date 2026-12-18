@@ -41,6 +41,10 @@ export type ChainManifest = {
   /// anchors only while the client reads that incarnation (a recreated stream
   /// restarts its numbering).
   cdc_stream_created?: string;
+  /// The `Nats-Msg-Id` of the message at `cutoff_seq` (and at `shared_cutoff_seq`): what a replica whose
+  /// position is the cut compares at its next connect. Absent when the cut names no message.
+  cutoff_id?: string;
+  shared_cutoff_id?: string;
   /// §10lw: a tenant table's cut on CDC_PUBLIC, where its open-tenant rows ride — read
   /// with `cutoff_seq`, so the snapshot holds every message at or before it.
   shared_cutoff_seq?: number;

@@ -280,7 +280,7 @@ function undoFixture(path = ':memory:') {
     CREATE TABLE IF NOT EXISTS _zebridge_base(tbl TEXT NOT NULL,row_id TEXT NOT NULL,at INTEGER NOT NULL,data TEXT,PRIMARY KEY(tbl,row_id));
     CREATE TABLE IF NOT EXISTS _zebridge_stamp (tbl TEXT PRIMARY KEY, incarnation INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS _zebridge_fence (tbl TEXT PRIMARY KEY);
-    CREATE TABLE IF NOT EXISTS _zebridge_generations (tbl TEXT PRIMARY KEY, watermark TEXT, cutoff_lsn INTEGER, seed_epoch INTEGER NOT NULL DEFAULT 0, seed_seq INTEGER, seed_stream TEXT, shared_seed_seq INTEGER);
+    CREATE TABLE IF NOT EXISTS _zebridge_generations (tbl TEXT PRIMARY KEY, watermark TEXT, cutoff_lsn INTEGER, seed_epoch INTEGER NOT NULL DEFAULT 0, seed_seq INTEGER, seed_stream TEXT, shared_seed_seq INTEGER, seed_id TEXT, shared_seed_id TEXT);
     CREATE TABLE IF NOT EXISTS _zebridge_reconcile(msg_id TEXT PRIMARY KEY,tbl TEXT NOT NULL,reason TEXT,version TEXT DEFAULT '',data TEXT,routes TEXT DEFAULT '',targets TEXT DEFAULT '',since INTEGER,state TEXT DEFAULT 'pending');
     CREATE TABLE IF NOT EXISTS p (id TEXT PRIMARY KEY, title TEXT);
     CREATE TABLE IF NOT EXISTS c (id TEXT PRIMARY KEY, pid TEXT NOT NULL REFERENCES p(id));`);

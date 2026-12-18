@@ -1802,6 +1802,10 @@ export class ZeBridge {
     try { await this.run(`ALTER TABLE _zebridge_generations ADD COLUMN seed_seq ${this.dialect.int64}`); } catch { /* present */ }
     try { await this.run(`ALTER TABLE _zebridge_generations ADD COLUMN seed_stream TEXT`); } catch { /* present */ }
     try { await this.run(`ALTER TABLE _zebridge_generations ADD COLUMN shared_seed_seq ${this.dialect.int64}`); } catch { /* present */ }
+    // The ids of the messages at the two cuts (the manifest's `cutoff_id`, `shared_cutoff_id`): a position
+    // taken from a cut has applied no message, and is checked against these (`sameMessageAt`).
+    try { await this.run(`ALTER TABLE _zebridge_generations ADD COLUMN seed_id TEXT`); } catch { /* present */ }
+    try { await this.run(`ALTER TABLE _zebridge_generations ADD COLUMN shared_seed_id TEXT`); } catch { /* present */ }
 
     for (const r of await this.run(`SELECT stream, created, born_empty FROM _zebridge_stream_seq WHERE created IS NOT NULL`)) {
       this.streamCreated.set(String(r.stream), String(r.created));
@@ -4902,9 +4906,11 @@ export class ZeBridge {
         this.hlcFloor = maxVersion(this.hlcFloor, normalizeVersion(pgTsToWire(manifest.cutoff_version)));
       }
     };
-    const upsert = `INSERT INTO _zebridge_generations (tbl, watermark, cutoff_lsn, seed_epoch, seed_seq, seed_stream, shared_seed_seq) VALUES (?, ?, ?, ?, ?, ?, ?)
+    const upsert = `INSERT INTO _zebridge_generations (tbl, watermark, cutoff_lsn, seed_epoch, seed_seq, seed_stream, shared_seed_seq, seed_id, shared_seed_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(tbl) DO UPDATE SET watermark = excluded.watermark, cutoff_lsn = excluded.cutoff_lsn, seed_epoch = excluded.seed_epoch,
-         seed_seq = excluded.seed_seq, seed_stream = excluded.seed_stream, shared_seed_seq = excluded.shared_seed_seq`;
+         seed_seq = excluded.seed_seq, seed_stream = excluded.seed_stream, shared_seed_seq = excluded.shared_seed_seq,
+         seed_id = excluded.seed_id, shared_seed_id = excluded.shared_seed_id`;
+    const cutIds = [manifest.cutoff_id ?? null, manifest.shared_cutoff_id ?? null];
     if (fenceRun) {
       await this.pruneInboxSeeded(table, seedLsn);
       // The completion DECISION is one exclusive section, on the chain the PREPARE uses: which participants are still owed, the
@@ -4930,7 +4936,7 @@ export class ZeBridge {
         const lapsed = joint && othersOwed === 0 ? await this.jointLapsed(table) : [];
         await this.transaction(async (txExec) => {
           await txExec(upsert, table, manifest.cutoff_version, seedLsn, state.seedEpoch ?? 0,
-            gated ? proof.gateSeq : null, gated ? manifest.cdc_stream : null, proof.sharedSeq);
+            gated ? proof.gateSeq : null, gated ? manifest.cdc_stream : null, proof.sharedSeq, ...cutIds);
           await this.installStamp(txExec, table, manifest);
           await txExec(`DELETE FROM _zebridge_fence WHERE tbl = ?`, table);
           await txExec(`DELETE FROM _zebridge_joint_done WHERE tbl = ?`, table);
@@ -4967,7 +4973,7 @@ export class ZeBridge {
       setAnchor();
       await this.pruneInboxSeeded(table, state.lsn);
       await this.transaction(async (txExec) => {
-        await txExec(upsert, table, manifest.cutoff_version, state.lsn, state.seedEpoch ?? 0, state.seedSeq ?? null, state.seedStream ?? null, proof.sharedSeq);
+        await txExec(upsert, table, manifest.cutoff_version, state.lsn, state.seedEpoch ?? 0, state.seedSeq ?? null, state.seedStream ?? null, proof.sharedSeq, ...cutIds);
         await this.installStamp(txExec, table, manifest);
       });
     }
@@ -6137,13 +6143,17 @@ export class ZeBridge {
   /// in fact been accepted. The grant is per key —
   /// `$JS.API.DIRECT.GET.VERDICTS.mutation_ack.<principal>.>` — scoped like `$KV.tenants`.
   /// Is the message at `seq` still the one applied there? False when NATS holds another or none;
-  /// null when it cannot tell (no id recorded for this position, no direct get, an error): the
+  /// null when it cannot tell (no id known for this position, no direct get, an error): the
   /// check is then skipped, never failed.
   private async sameMessageAt(jsm: any, stream: string, seq: number): Promise<boolean | null> {
     let want: string | undefined;
     try {
       const r = (await this.run(`SELECT last_id FROM _zebridge_stream_seq WHERE stream = ? AND last_seq = ? AND last_id_seq = ?`, stream, seq, seq))[0];
       want = r?.last_id ?? undefined;
+      // No message applied there: the position is a seeded chain's cut, whose message the manifest named.
+      want ??= (await this.run(`SELECT seed_id FROM _zebridge_generations WHERE seed_stream = ? AND seed_seq = ? AND seed_id IS NOT NULL`, stream, seq))[0]?.seed_id;
+      if (stream === this.config.grammar.cdc_streams?.public)
+        want ??= (await this.run(`SELECT shared_seed_id FROM _zebridge_generations WHERE shared_seed_seq = ? AND shared_seed_id IS NOT NULL`, seq))[0]?.shared_seed_id;
     } catch { return null; }
     if (!want || !jsm.direct?.getMessage) return null;
     try {

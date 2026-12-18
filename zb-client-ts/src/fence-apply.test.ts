@@ -61,7 +61,7 @@ function client(path: string, world: World, opts: { hook?: Hook; others?: string
   const db = new DatabaseSync(path);
   db.exec(`
     CREATE TABLE IF NOT EXISTS _zebridge_stream_seq (stream TEXT PRIMARY KEY, last_seq INTEGER NOT NULL, created TEXT);
-    CREATE TABLE IF NOT EXISTS _zebridge_generations (tbl TEXT PRIMARY KEY, watermark TEXT NOT NULL, cutoff_lsn INTEGER NOT NULL, seed_epoch INTEGER NOT NULL DEFAULT 0, seed_seq INTEGER, seed_stream TEXT, shared_seed_seq INTEGER);
+    CREATE TABLE IF NOT EXISTS _zebridge_generations (tbl TEXT PRIMARY KEY, watermark TEXT NOT NULL, cutoff_lsn INTEGER NOT NULL, seed_epoch INTEGER NOT NULL DEFAULT 0, seed_seq INTEGER, seed_stream TEXT, shared_seed_seq INTEGER, seed_id TEXT, shared_seed_id TEXT);
     CREATE TABLE IF NOT EXISTS _zebridge_fence (tbl TEXT PRIMARY KEY, joint INTEGER);
     CREATE TABLE IF NOT EXISTS _zebridge_joint_done (tbl TEXT NOT NULL, stream TEXT NOT NULL, cut INTEGER NOT NULL, created TEXT NOT NULL, PRIMARY KEY (tbl, stream));
     CREATE TABLE IF NOT EXISTS _zebridge_sync (id INTEGER PRIMARY KEY, global_last_lsn INTEGER, global_last_seq INTEGER);
@@ -140,11 +140,11 @@ function client(path: string, world: World, opts: { hook?: Hook; others?: string
 /// the follower the fence exists for.
 function follower(path: string, world: World, seededOthers: string[] = []) {
   const t = client(path, world);
-  for (const o of seededOthers) t.db.exec(`INSERT INTO _zebridge_generations VALUES ('${o}', '${VERSION(1)}', 1, 0, 470, '${OWN}', 70)`);
+  for (const o of seededOthers) t.db.exec(`INSERT INTO _zebridge_generations (tbl, watermark, cutoff_lsn, seed_epoch, seed_seq, seed_stream, shared_seed_seq) VALUES ('${o}', '${VERSION(1)}', 1, 0, 470, '${OWN}', 70)`);
   t.db.exec(`
     INSERT INTO item VALUES (91,'acme','old','${VERSION(1)}'),(92,'acme','old','${VERSION(1)}'),(93,'acme','old','${VERSION(1)}');
     INSERT INTO _zebridge_stream_seq VALUES ('${OWN}', 500, 'own-1'), ('${PUB}', 90, 'pub-1');
-    INSERT INTO _zebridge_generations VALUES ('item', '${VERSION(1)}', 1, 0, 480, '${OWN}', 80);
+    INSERT INTO _zebridge_generations (tbl, watermark, cutoff_lsn, seed_epoch, seed_seq, seed_stream, shared_seed_seq) VALUES ('item', '${VERSION(1)}', 1, 0, 480, '${OWN}', 80);
   `);
   t.close();
 }
@@ -1326,7 +1326,7 @@ function pairFollower(path: string, world: World) {
     INSERT INTO orders VALUES (81,'acme','old-o','${VERSION(1)}'),(82,'acme','old-o','${VERSION(1)}');
     INSERT INTO catalogue VALUES (1,'acme','kept','${VERSION(1)}');
     INSERT INTO _zebridge_stream_seq VALUES ('${OWN}', 500, 'own-1'), ('${PUB}', 90, 'pub-1');
-    INSERT INTO _zebridge_generations VALUES ('catalogue', '${VERSION(1)}', 1, 0, 470, '${OWN}', 70);
+    INSERT INTO _zebridge_generations (tbl, watermark, cutoff_lsn, seed_epoch, seed_seq, seed_stream, shared_seed_seq) VALUES ('catalogue', '${VERSION(1)}', 1, 0, 470, '${OWN}', 70);
   `);
   t.close();
 }
