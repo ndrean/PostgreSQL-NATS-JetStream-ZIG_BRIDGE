@@ -253,17 +253,42 @@ fn initNatsPublisher(
         io,
     );
     publisher.metrics = metrics;
+    publisher.stop = &should_stop;
     errdefer publisher.deinit();
 
     publisher.metrics = metrics;
-    publisher.connect() catch |err| {
-        log.err(
-            "🔴 Cannot reach NATS at {s}:{d} ({s}) — check NATS_URL. The bridge needs NATS at startup; it does not run degraded.",
-            .{ endpoint.host, endpoint.port, @errorName(err) },
-        );
-        return err;
+    // NATS not up yet (a reboot, a restart under its supervisor): wait for it, with the
+    // publisher's backoff, rather than exit. An exit here under systemd's default start limit
+    // (5 in 10 s) left the unit failed for good once NATS was back. A wrong URL or identity
+    // still ends the bridge at once.
+    var wait_ms: u64 = Config.Retry.publish_backoff_ms;
+    while (true) {
+        publisher.connect() catch |err| {
+            if (natsAwayAtBoot(err)) {
+                log.warn("⏳ NATS unavailable at {s}:{d} ({s}) — waiting {d} ms before trying again", .{ endpoint.host, endpoint.port, @errorName(err), wait_ms });
+                utils.sleep(wait_ms * std.time.ns_per_ms);
+                wait_ms = @min(wait_ms * 2, Config.Retry.publish_max_backoff_ms);
+                continue;
+            }
+            log.err(
+                "🔴 Cannot reach NATS at {s}:{d} ({s}) — check NATS_URL. The bridge needs NATS at startup; it does not run degraded.",
+                .{ endpoint.host, endpoint.port, @errorName(err) },
+            );
+            return err;
+        };
+        return publisher;
+    }
+}
+
+/// A failure that passes once NATS is up (libzb `Transport.transientConnectError`).
+fn natsAwayAtBoot(err: anyerror) bool {
+    const transient = [_][]const u8{
+        "ConnectionFailed",      "ConnectionRefused",  "ConnectionTimedOut", "Timeout",
+        "NoServerAvailable",     "NetworkUnreachable", "HostUnreachable",    "NameServerFailure",
+        "ConnectionResetByPeer", "BrokenPipe",
     };
-    return publisher;
+    for (transient) |name| if (std.mem.eql(u8, @errorName(err), name)) return true;
+    return false;
 }
 
 /// Initialize async batch publisher (does NOT start the thread - caller must call start())
@@ -2591,10 +2616,6 @@ pub fn main(init: std.process.Init) !void {
         }
 
         utils.sleep(100 * std.time.ns_per_ms); // 100ms
-    }
-
-    if (batch_pub.isFlushComplete() and !batch_pub.hasFatalError()) {
-        log.info("✅ Flush thread completed - all events published to NATS", .{});
     }
 
     // Send final ACK to PostgreSQL with last confirmed LSN

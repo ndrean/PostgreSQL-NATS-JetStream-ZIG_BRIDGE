@@ -1463,6 +1463,20 @@ pub const BatchPublisher = struct {
                     err,
                 });
 
+                // NATS unreachable (a restart, a dead link) or too busy to acknowledge: wait for
+                // it, with no budget. The ring keeps filling meanwhile; once full it holds the
+                // WAL reader, and its 30 s watchdog (event_processor) ends the bridge. So the
+                // outage survived is RING_BUFFER_COUNT's worth of events plus 30 s: a supervised
+                // NATS restart fits (fleet bench, 12,000 devices: 5 retries in 3 s stopped the
+                // bridge). A refusal (stream full, no stream) keeps the budget below.
+                if (natsUnavailable(err)) {
+                    if (self.should_stop.load(.seq_cst)) return err; // the slot replays it
+                    log.warn("⏳ NATS unavailable ({s}) — waiting {d} ms; the ring holds the events meanwhile", .{ @errorName(err), backoff_ms });
+                    utils.sleep(backoff_ms * std.time.ns_per_ms);
+                    backoff_ms = @min(backoff_ms * 2, self.config.max_backoff_ms);
+                    continue;
+                }
+
                 if (retry_count >= max_retries) {
                     // Exhausted retries - set fatal flag to stop PostgreSQL replication
                     log.err("🔴 FATAL: Exhausted retries for batch publish - stopping bridge to prevent WAL overflow", .{});
@@ -1479,6 +1493,14 @@ pub const BatchPublisher = struct {
                 retry_count += 1;
             }
         }
+    }
+
+    /// The broker is away or overloaded, not refusing: worth waiting for (`flushBatch`).
+    fn natsUnavailable(err: anyerror) bool {
+        return switch (err) {
+            error.ConnectionClosed, error.NotConnected, error.ConnectionRefused, error.StaleConnection, error.AckTimeout, error.Timeout, error.ReconnectionFailed => true,
+            else => false,
+        };
     }
 
     /// Decode a value from the packed buffer and convert to encoder value
