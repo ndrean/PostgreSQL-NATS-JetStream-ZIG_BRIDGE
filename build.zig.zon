@@ -1,6 +1,6 @@
 .{
     .name = .bridge,
-    .version = "0.3.4",
+    .version = "0.3.5",
     .fingerprint = 0x69780f9fa376900c,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{
