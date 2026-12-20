@@ -21,7 +21,8 @@ pub const Postgres = struct {
     /// its own application-level heartbeat, but the **snapshot and mutation connections
     /// sit idle for long stretches**: if a NAT or a paused VM silently forgets the flow,
     /// the next query *hangs* for hours instead of failing. libpq accepts these in the
-    /// conninfo, so a dead peer is detected in ~60s (30 + 3×10) rather than ~2h.
+    /// conninfo, so a dead peer is detected in ~60s (30 + 3×10) rather than ~2h. The init SQL sets
+    /// the same on the two roles, for PostgreSQL's side of a bridge machine that died.
     pub const tcp_keepalives_idle_s = 30;
     pub const tcp_keepalives_interval_s = 10;
     pub const tcp_keepalives_count = 3;
