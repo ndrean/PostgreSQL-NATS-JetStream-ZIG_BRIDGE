@@ -127,7 +127,7 @@ Then one credential per truck, and the service's own:
 mkdir devices
 for i in 1 2 3 4 5; do bridge --mint-sensor --name truck-$i --store operator.store > devices/truck-$i.creds; done
 bridge --mint-responder --name temperatures --tenant _default --store operator.store > temperatures.creds
-pip install zebridge nats-py paho-mqtt
+pip install zebridge nats-py nkeys paho-mqtt     # nkeys: nats-py needs it for .creds
 NATS_URL=… ./temperatures.py --creds temperatures.creds --devices devices
 ```
 
