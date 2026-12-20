@@ -18,6 +18,7 @@ the lost rows), and fresh (first connection after the loss). The contract: each 
 More stacks play the positions and cuts that no applied message vouches for: `run_just_seeded` (the
 position is a chain's cut), `run_other_table` (an idle client moved to the stream's end over a table it
 does not follow) and `run_stale_manifest` (the manifest survived, the messages up to its cut did not).
+`run_lost_object`: the manifest survived, the object it names did not.
 `run_leaf`: the clients are connected to a seeding leaf that stays up, so no reconnect tells them.
 A part's name as the argument plays it alone.
 
@@ -320,6 +321,46 @@ async def run_stale_manifest(tmp):
         s.stop()
 
 
+async def run_lost_object(tmp, bridge_dies=True):
+    """NATS lost the chain's newest object and kept the manifest that names it, on a table nobody writes to
+    any more: PostgreSQL's bookkeeping still lists the object, so only a check of the store can tell."""
+    s = Stack(tmp, "po" if bridge_dies else "pq", 26, {"CONFIRM_HOLD_MS": "6000", "CDC_MAX_AGE_SECONDS": "3600"}, int(os.environ.get("ZB_TEST_PG_PORT", "5432")))
+    store, snap = tmp / f"{s.name}-js", tmp / f"{s.name}-at-last-fsync"
+    try:
+        s.start({"dev-a": "t_a"})
+        s.create_table({"t_a": 50}, "a")
+        bridge = s.bridge_up()
+        js = await Js().open(s)
+        check("the tenant mapping is published", await js.tenants_ready(s.creds))
+        gen, t0 = 0, time.monotonic()
+        while not gen and time.monotonic() - t0 < 60: gen = ((await js.manifest("t_a")) or {}).get("gen", 0); await asyncio.sleep(0.25)
+        freeze_copy(s, store, snap)
+        s.sql(f"INSERT INTO {T} (id, tenant_id, note) SELECT 'late-' || i, 't_a', 'late' FROM generate_series(1, 20) i")
+        last, t0 = gen, time.monotonic()
+        while last == gen and time.monotonic() - t0 < 60: last = (await js.manifest("t_a"))["gen"]; await asyncio.sleep(0.25)
+        check(f"g{last} carries the late rows; NATS had flushed up to g{gen}", last > gen)
+        await js.close()
+        for label in ([bridge] if bridge_dies else []) + ["nats"]:
+            p = s.procs.pop(label); p.kill(); p.wait()
+        for old in snap.glob("**/streams/OBJ_*"):
+            live = store / old.relative_to(snap)
+            shutil.rmtree(live); shutil.copytree(old, live)
+        s.spawn("nats", ["nats-server", "-c", str(tmp / f"{s.name}.conf")], dict(os.environ))
+        s.wait_log("nats", "Server is ready")
+        if bridge_dies: s.bridge_up()
+        js = await Js().open(s)
+        check(f"the manifest of g{last} survived its object", ((await js.manifest("t_a")) or {}).get("gen", 0) >= last)
+        await js.close()
+        clients = [("libzb-after", Client(s, "libzb-after", "dev-a", "t_a")), ("ts-after", TsClient(s, "ts-after", "dev-a", "t_a"))]
+        for _, c in clients: c.start()
+        await equal(clients, s, 90)
+    finally:
+        s.stop()
+
+
+async def run_lost_object_bridge_up(tmp): await run_lost_object(tmp, bridge_dies=False)
+
+
 async def run_leaf(tmp):
     """The hub loses its last writes; a seeding leaf, up throughout, keeps its copies of them: the
     manifest, cut in the lost window, and the objects. The clients connect to the leaf."""
@@ -388,7 +429,7 @@ async def run_leaf(tmp):
 
 
 if __name__ == "__main__":
-    for part in (run, run_just_seeded, run_other_table, run_stale_manifest, run_leaf):
+    for part in (run, run_just_seeded, run_other_table, run_stale_manifest, run_lost_object, run_lost_object_bridge_up, run_leaf):
         if len(sys.argv) > 1 and sys.argv[1] != part.__name__: continue
         with tempfile.TemporaryDirectory(prefix="zb-pl-") as d:
             try: asyncio.run(part(pathlib.Path(d)))
