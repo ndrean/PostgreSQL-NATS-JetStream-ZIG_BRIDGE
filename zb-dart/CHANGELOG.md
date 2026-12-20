@@ -1,3 +1,7 @@
+## 0.3.5
+
+- A device that comes back after a quiet period follows live changes again at once. In 0.3.4 a message that had merely expired at its saved position was taken for a lost one: libzb then re-opened its consumer at every poll and received no live change until the next snapshot.
+
 ## 0.3.4
 
 - Replicas stay right after a power loss on the NATS machine: libzb checks that each saved position still names the message it applied, and catches up from a snapshot when it does not. Upgrade the hub first (`bridge --init-nats --update` adds the permission this check reads with).
