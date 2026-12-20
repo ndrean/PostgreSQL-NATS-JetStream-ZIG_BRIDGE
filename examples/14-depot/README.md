@@ -102,6 +102,33 @@ Then:
    row, the depots, the fast chargers per town. With **live** on, a truck sent anywhere
    re-runs the query.
 
+## 4. The temperatures
+
+Each truck carries three simulated probes, published over MQTT every 2 seconds. A truck's popup shows them; **Temperatures…** opens their graphs over the last ten minutes, and a target. The default target is -18 °C, and the probes then read between -18.1 and -18.0. Set it to -15: the truck warms up within seconds, and above -17 °C every screen shows a red alarm and a red truck, until the target is reset.
+
+- **The target is data.** It is a second register of `trucks.plan`, `temp`, written to PostgreSQL and replicated like the trip.
+- **The readings are not.** They stay in NATS (`READINGS__default`, one day) and never reach PostgreSQL. A browser has no right to read that stream: it asks `query._default.temperatures` every 2 seconds, for what came after the last reading it has. A probe silent for 15 seconds shows "no temperature signal", never its last value.
+
+[`temperatures.py`](temperatures.py) plays the trucks and answers the question. It needs the MQTT listener in nats-server, which requires a server name:
+
+```
+server_name: hub
+mqtt {
+  host: "127.0.0.1"
+  port: 1883
+}
+```
+
+Then one credential per truck, and the service's own:
+
+```sh
+mkdir devices
+for i in 1 2 3 4 5; do bridge --mint-sensor --name truck-$i --store operator.store > devices/truck-$i.creds; done
+bridge --mint-responder --name temperatures --tenant _default --store operator.store > temperatures.creds
+pip install zebridge nats-py paho-mqtt
+NATS_URL=… ./temperatures.py --creds temperatures.creds --devices devices
+```
+
 ## What it measured
 
 On 2026-10-06 and 07, the page on a laptop and two phones, the hub on a VPS (Supabase, the bridge, NATS, Valhalla):

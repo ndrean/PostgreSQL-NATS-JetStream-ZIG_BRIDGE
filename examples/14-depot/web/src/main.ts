@@ -27,6 +27,7 @@
 /// `?as=<name>` keeps a separate identity and replica (two editors in one browser).
 import L from 'leaflet';
 import { ZeBridge, NotEnrolled, mergeRegisters } from '@zebridge/client';
+import { alarmOf, startTemperatures, temperatureText } from './temperatures.ts';
 
 const T0 = performance.now();
 const NANTES: L.LatLngTuple = [47.2184, -1.5536];
@@ -87,7 +88,8 @@ type Point = { lat: number; lng: number; label: string; charger?: string; place?
 /// `stops`: the places between from and to, in order (a delivery round).
 type Leg = { from: Point; stops?: Point[]; to: Point; started_at: string };
 type Register<T> = { v: T; t: string; w: string };
-type Plan = { leg?: Register<Leg> };
+/// `temp`: the cold room's target, °C (temperatures.ts).
+type Plan = { leg?: Register<Leg>; temp?: Register<number> };
 /// What the next charger click fills: From, To, a stop by its index, or a new stop.
 type Active = 'from' | 'to' | 'add' | number;
 /// This browser's own plan per truck: chosen, not yet sent.
@@ -126,16 +128,16 @@ async function readTrucks(): Promise<void> {
     });
     // Say what someone else changed, and drop what the row now holds of mine.
     const m = mine.get(r.id);
-    for (const k of ['leg'] as const) {
+    const leg = plan.leg;
+    if (known && leg && leg.t !== before.leg?.t && leg.w !== zb.principal) {
+      const n = leg.v.stops?.length ?? 0;
+      notice.textContent = `${leg.w} sent ${r.name} to ${leg.v.to.label}${n ? ` via ${n} stop(s)` : ''}`;
+      // Someone else decided: what this screen was preparing for the truck is stale now.
+      draft.delete(r.id);
+    }
+    for (const k of ['leg', 'temp'] as const) {
       const now = plan[k];
-      if (!now || now.t === before[k]?.t) continue;
-      if (known && now.w !== zb.principal) {
-        const n = now.v.stops?.length ?? 0;
-        notice.textContent = `${now.w} sent ${r.name} to ${now.v.to.label}${n ? ` via ${n} stop(s)` : ''}`;
-        // Someone else decided: what this screen was preparing for the truck is stale now.
-        draft.delete(r.id);
-      }
-      if (m?.[k] && now.t >= m[k]!.t) delete m[k];
+      if (now && now.t !== before[k]?.t && m?.[k] && now.t >= m[k]!.t) delete m[k];
     }
     if (m && !Object.keys(m).length) mine.delete(r.id);
   }
@@ -152,7 +154,7 @@ async function writePlan(id: string): Promise<void> {
   await zb.mutate('trucks', 'UPDATE', { id }, { plan: merged });
 }
 
-function setRegister(id: string, key: 'leg', v: Leg): void {
+function setRegister<K extends keyof Plan>(id: string, key: K, v: NonNullable<Plan[K]>['v']): void {
   const m = mine.get(id) ?? {};
   (m as any)[key] = { v, t: zb.stamp(), w: zb.principal };
   mine.set(id, m);
@@ -331,6 +333,8 @@ const PALETTE = ['#d1361f', '#1f6feb', '#1a7f37', '#8e44ad', '#d68910', '#00838f
 const colourOf = (id: string) => PALETTE[Math.max(0, [...trucks.keys()].indexOf(id)) % PALETTE.length];
 
 async function refresh(): Promise<void> {
+  // The markers are made again: an open popup must survive it (a click selects, which redraws).
+  const opened = [...truckMarkers].find(([, mk]) => mk.isPopupOpen())?.[0];
   routeLayer.clearLayers();
   truckLayer.clearLayers();
   truckMarkers.clear();
@@ -357,6 +361,7 @@ async function refresh(): Promise<void> {
         .on('click', () => selectTruck(t.id))
         .addTo(truckLayer);
       truckMarkers.set(t.id, mk);
+      if (t.id === opened) mk.openPopup();
     }
   }
   showPanel();
@@ -364,8 +369,9 @@ async function refresh(): Promise<void> {
 
 function truckPopup(t: Truck): string {
   const leg = viewPlan(t.id).leg?.v;
-  if (!leg) return `<b>${t.name}</b><br>at its depot<br>${t.depot.label}`;
-  return `<b>${t.name}</b><br>${tripText(t) ?? `to ${leg.to.label}<br>route…`}`;
+  const temps = `<br><span class="temps">${temperatureText(t.id)}</span><br><a href="#temperatures">graphs and target</a>`;
+  if (!leg) return `<b>${t.name}</b><br>at its depot<br>${t.depot.label}${temps}`;
+  return `<b>${t.name}</b><br>${tripText(t) ?? `to ${leg.to.label}<br>route…`}${temps}`;
 }
 
 /// The truck has reached the final To of its current leg.
@@ -384,6 +390,10 @@ setInterval(() => {
     const t = trucks.get(id);
     const at = t && whereIs(t);
     if (at) mk.setLatLng(at);
+    mk.getElement()?.classList.toggle('hot', alarmOf(id));
+    // Its text only: Leaflet's own update() would pan the map back to it every second.
+    const temps = mk.isPopupOpen() && mk.getPopup()!.getElement()?.querySelector('.temps');
+    if (temps) temps.innerHTML = temperatureText(id);
     const now = arrivedOf(id);
     if (arrivedSeen.has(id) && arrivedSeen.get(id) !== now) arrival = true;
     arrivedSeen.set(id, now);
@@ -949,6 +959,14 @@ try {
 }
 const tConnected = performance.now();
 online = true;
+startTemperatures({
+  ask: (after) => zb.request('query._default.temperatures', { after }),
+  trucks: () => [...trucks.values()],
+  selected: () => selected,
+  select: selectTruck,
+  target: (id) => viewPlan(id).temp?.v,
+  setTarget: (id, v) => setRegister(id, 'temp', v),
+});
 zb.onChange('charge_points', () => { void drawChargers(); });
 zb.onChange('places', () => { void drawChargers(); });
 await readTrucks();

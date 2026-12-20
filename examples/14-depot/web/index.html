@@ -46,6 +46,13 @@
       #closest { font-size: 13px; }
       #closest ol { margin: 4px 0 0; padding-left: 20px; }
       #closestBtn.armed { outline: 2px solid #1f6feb; }
+      .truck.hot span { background: #e5261f; }
+      .hot-text { color: #e5261f; font-weight: 700; }
+      /* The temperatures, over the map: the same page, so the same connection and replica. */
+      #temps { position: fixed; inset: 0; z-index: 2000; overflow-y: auto; padding: 12px; background: Canvas; }
+      #temps header { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; margin-bottom: 10px; }
+      #temps input { font: inherit; width: 5em; padding: 5px; }
+      #alarm { padding: 10px; border-radius: 6px; background: #e5261f; color: #fff; font-weight: 700; }
       .target { font-size: 22px; line-height: 22px; text-align: center; filter: drop-shadow(0 0 2px #fff); }
       .depot { width: 14px; height: 14px; background: #333; border: 2px solid #fff; box-sizing: border-box; }
       /* A phone: the panel a fixed 40 % of the screen, scrolling inside; the map the rest,
@@ -71,6 +78,7 @@
       <div id="eta"></div>
       <button id="closestBtn" title="then tap a place on the map">Closest truck…</button>
       <div id="closest"></div>
+      <a href="#temperatures">Temperatures…</a>
       <div id="detail"></div>
       <div id="notice"></div>
       <div id="status">connecting…</div>
@@ -91,6 +99,20 @@
         <div id="sqlout"></div>
       </details>
     </main>
+    <section id="temps" hidden>
+      <header>
+        <a href="#">← Map</a>
+        <label class="inline">Truck <select id="tempTruck"></select></label>
+        <form id="tempForm" class="inline">
+          <label class="inline">Target °C <input id="tempTarget" type="number" min="-30" max="10" step="0.5" required /></label>
+          <button>Set</button>
+          <button type="button" id="tempReset">Reset to -18</button>
+        </form>
+        <span id="tempNow"></span>
+      </header>
+      <div id="alarm" role="alert" hidden></div>
+      <div id="charts"></div>
+    </section>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

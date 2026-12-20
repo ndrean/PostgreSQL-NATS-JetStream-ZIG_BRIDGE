@@ -17,6 +17,7 @@
     "fzstd": "0.1.1",
     "leaflet": "^1.9.4",
     "sqlocal": "^0.18.0",
+    "uplot": "^1.6.32",
     "uuid": "^14.0.1",
     "@zebridge/client": "link:../../../zb-client-ts"
   },
