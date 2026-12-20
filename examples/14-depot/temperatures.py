@@ -3,6 +3,7 @@
 that answers with the last ten minutes of them.
 
     temperatures.py --creds temperatures.creds --devices ./devices
+    echo truck-2/temp-3 >> /tmp/zb-temperatures.silent    # that probe stops (one per line)
 
     MQTT  sensors/_default/<truck>/temp-1..3 ─▶ stream READINGS__default ─▶ the last 10 minutes, in memory
     query._default.temperatures {"after": <seq>}  ─▶  the readings after that one
@@ -13,9 +14,10 @@ has a responder's (`bridge --mint-responder --name temperatures`): it answers th
 and reads the stream. What it answers was read back from the stream, never taken from the
 simulation, so a real probe can replace a simulated one.
 
-The target is a decision, so it lives in PostgreSQL: the register `temp` of `trucks.plan`,
-written by the page and followed here in a replica of `trucks`. A truck's air moves to its
-target in a few seconds, and a probe reads up to 0.1 °C under it: -18.1 to -18.0 by default.
+The target is a decision, so it lives in PostgreSQL: `shipment_settings.target`, written by
+the page and followed here in a replica. A truck's air moves to its target in a few seconds,
+and a probe reads up to 0.1 °C under it: -18.1 to -18.0 by default. A probe named in the
+`--silent` file sends nothing, the file being read again at each reading.
 
 It exits when its own readings stop coming back; the service manager starts it again.
 """
@@ -28,22 +30,12 @@ from zebridge import ZeBridge
 
 TENANT = "_default"
 PROBES = ("temp-1", "temp-2", "temp-3")
-TARGET, LIMIT = -18.0, -17.0     # °C: the default setting; above the limit, the page shows the alarm
+TARGET = -18.0                   # °C: before the replica holds the shipment's own
 PERIOD_S, HISTORY_S, SILENCE_S = 2.0, 600, 30
 
 
 def jwt_of(creds: pathlib.Path) -> str:
     return re.search(r"-----BEGIN NATS USER JWT-----\s*(\S+)\s*------END", creds.read_text()).group(1)
-
-
-def target_of(plan) -> float:
-    """The register `temp` of a truck's plan. Any enrolled browser writes it: a value that is
-    not a temperature between -30 and 10 is ignored."""
-    try:
-        v = (json.loads(plan) if isinstance(plan, str) else plan)["temp"]["v"]
-    except (KeyError, TypeError, ValueError):
-        return TARGET
-    return float(v) if type(v) in (int, float) and -30 <= v <= 10 else TARGET
 
 
 def point_of(subject: str, data: bytes):
@@ -77,7 +69,7 @@ class Readings:
         with self.lock:
             rows = [p[1:] for p in self.points if p[0] > seq]
             top = self.points[-1][0] if self.points else 0
-        return {"seq": top, "now": int(time.time() * 1000), "limit": LIMIT,
+        return {"seq": top, "now": int(time.time() * 1000),
                 "columns": ["truck", "probe", "ms", "value"], "rows": rows}
 
 
@@ -101,7 +93,9 @@ def main():
     ap.add_argument("--devices", required=True, type=pathlib.Path, help="a folder of <truck>.creds (bridge --mint-sensor)")
     ap.add_argument("--url", default=os.environ.get("NATS_URL", "nats://127.0.0.1:4222"))
     ap.add_argument("--mqtt", default="127.0.0.1:1883")
-    ap.add_argument("--db", default=os.path.join(tempfile.gettempdir(), "zb-temperatures.sqlite3"), help="the replica of `trucks` and `charge_points`")
+    ap.add_argument("--db", default=os.path.join(tempfile.gettempdir(), "zb-temperatures.sqlite3"), help="the replica of `shipment_settings`")
+    ap.add_argument("--silent", type=pathlib.Path, default=pathlib.Path(tempfile.gettempdir(), "zb-temperatures.silent"),
+                    help="probes that send nothing, one '<truck>/<probe>' per line")
     a = ap.parse_args()
 
     host, port = a.mqtt.rsplit(":", 1)
@@ -120,9 +114,9 @@ def main():
     reader = threading.Thread(target=lambda: asyncio.run(follow(r, a.url, a.creds, f"_INBOX.{a.name}", history)), daemon=True, name="follow")
     reader.start()
 
-    # charge_points too: `trucks.depot` references it, and a replica without it cannot apply a truck.
+    # The tables it references too: a replica without them cannot apply a row.
     with ZeBridge(nats_url=a.url, creds_path=a.creds, ca_file=os.environ.get("NATS_TLS_CA"), db_path=a.db,
-                  client_id=a.name, tables=["trucks", "charge_points"], heartbeat_ms=0) as zb:
+                  client_id=a.name, tables=["charge_points", "trucks", "shipment_settings"], heartbeat_ms=0) as zb:
         def temperatures(q, _tenant):
             after = q.get("after", 0) if isinstance(q, dict) else 0
             return r.after(after if type(after) is int else 0)
@@ -131,11 +125,14 @@ def main():
         print(f"{len(devices)} truck(s) over MQTT, answering query.{TENANT}.temperatures", flush=True)
         air = {}
         while reader.is_alive() and time.monotonic() - r.last < SILENCE_S:
-            plans = {t["id"]: t["plan"] for t in zb.query("SELECT id, plan FROM trucks WHERE deleted_at IS NULL")}
+            targets = {s["truck_id"]: s["target"] for s in zb.query("SELECT truck_id, target FROM shipment_settings WHERE deleted_at IS NULL")}
+            silent = set(a.silent.read_text().split()) if a.silent.exists() else set()
             for truck, c in devices.items():
-                target = target_of(plans.get(truck))
+                target = targets.get(truck, TARGET)
                 air[truck] = air.get(truck, target) + 0.25 * (target - air.get(truck, target))
                 for probe in PROBES:
+                    if f"{truck}/{probe}" in silent:
+                        continue
                     value = round(air[truck] - random.uniform(0, 0.1), 3)
                     c.publish(f"sensors/{TENANT}/{truck}/{probe}", json.dumps({"value": value, "ts_ms": int(time.time() * 1000)}))
             time.sleep(PERIOD_S)

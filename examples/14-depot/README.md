@@ -104,9 +104,11 @@ Then:
 
 ## 4. The temperatures
 
-Each truck carries three simulated probes, published over MQTT every 2 seconds. A truck's popup shows them; **Temperatures…** opens their graphs over the last ten minutes, and a target. The default target is -18 °C, and the probes then read between -18.1 and -18.0. Set it to -15: the truck warms up within seconds, and above -17 °C every screen shows a red alarm and a red truck, until the target is reset.
+Each truck carries three simulated probes, published over MQTT every 2 seconds. A truck's popup shows them; **Temperatures…** opens their graphs over the last ten minutes, and a target. The default target is -18 °C, and the probes then read between -18.1 and -18.0. Set it to -15: the truck warms up within seconds, and above the shipment's limit (-17 °C) every screen shows a red alarm and a red truck, until the target is reset.
 
-- **The target is data.** It is a second register of `trucks.plan`, `temp`, written to PostgreSQL and replicated like the trip.
+A probe that stops sending is an alarm too, until someone gives a reason for it: a list, or "Other" with a text. The probe then shows the reason in orange on every screen. A reason covers one outage: if the probe comes back and stops again, the alarm returns. It never covers heat, nor all three probes silent at once: then nobody knows the temperature. To silence a probe of the simulation, `echo truck-1/temp-2 >> /tmp/zb-temperatures.silent`; empty the file to bring it back.
+
+- **The decisions are data.** `shipment_settings` holds a shipment's target and limit, `sensor_acks` the reasons given, with the moment the outage began and the moment of the tap (maybe offline). PostgreSQL refuses an empty reason and any change to one already given. A device that only writes reasons, a driver's phone, can list `sensor_acks` among its on-demand tables: its writes are sent, and it keeps no copy of the history.
 - **The readings are not.** They stay in NATS (`READINGS__default`, one day) and never reach PostgreSQL. A browser has no right to read that stream: it asks `query._default.temperatures` every 2 seconds, for what came after the last reading it has. A probe silent for 15 seconds shows "no temperature signal", never its last value.
 
 [`temperatures.py`](temperatures.py) plays the trucks and answers the question. It needs the MQTT listener in nats-server, which requires a server name:

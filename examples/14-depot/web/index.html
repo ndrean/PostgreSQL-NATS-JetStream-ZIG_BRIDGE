@@ -48,6 +48,8 @@
       #closestBtn.armed { outline: 2px solid #1f6feb; }
       .truck.hot span { background: #e5261f; }
       .hot-text { color: #e5261f; font-weight: 700; }
+      .told { color: #d68910; }
+      #silent form { margin: 6px 0; padding: 8px; border-left: 4px solid #d68910; }
       /* The temperatures, over the map: the same page, so the same connection and replica. */
       #temps { position: fixed; inset: 0; z-index: 2000; overflow-y: auto; padding: 12px; background: Canvas; }
       #temps header { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; margin-bottom: 10px; }
@@ -111,6 +113,7 @@
         <span id="tempNow"></span>
       </header>
       <div id="alarm" role="alert" hidden></div>
+      <div id="silent"></div>
       <div id="charts"></div>
     </section>
     <script type="module" src="/src/main.ts"></script>

@@ -53,7 +53,7 @@ const zb = new ZeBridge({
   invite: qs.get('invite') ?? undefined,
   // `?as=<name>`: a separate identity and replica, so two people can share one browser.
   dbPath: qs.get('as') ? `depot-${qs.get('as')}.sqlite3` : 'depot.sqlite3',
-  tables: ['charge_points', 'trucks', 'places'],
+  tables: ['charge_points', 'trucks', 'places', 'shipment_settings', 'sensor_acks'],
 });
 (window as any).zb = zb;
 
@@ -88,8 +88,7 @@ type Point = { lat: number; lng: number; label: string; charger?: string; place?
 /// `stops`: the places between from and to, in order (a delivery round).
 type Leg = { from: Point; stops?: Point[]; to: Point; started_at: string };
 type Register<T> = { v: T; t: string; w: string };
-/// `temp`: the cold room's target, °C (temperatures.ts).
-type Plan = { leg?: Register<Leg>; temp?: Register<number> };
+type Plan = { leg?: Register<Leg> };
 /// What the next charger click fills: From, To, a stop by its index, or a new stop.
 type Active = 'from' | 'to' | 'add' | number;
 /// This browser's own plan per truck: chosen, not yet sent.
@@ -128,16 +127,16 @@ async function readTrucks(): Promise<void> {
     });
     // Say what someone else changed, and drop what the row now holds of mine.
     const m = mine.get(r.id);
-    const leg = plan.leg;
-    if (known && leg && leg.t !== before.leg?.t && leg.w !== zb.principal) {
-      const n = leg.v.stops?.length ?? 0;
-      notice.textContent = `${leg.w} sent ${r.name} to ${leg.v.to.label}${n ? ` via ${n} stop(s)` : ''}`;
-      // Someone else decided: what this screen was preparing for the truck is stale now.
-      draft.delete(r.id);
-    }
-    for (const k of ['leg', 'temp'] as const) {
+    for (const k of ['leg'] as const) {
       const now = plan[k];
-      if (now && now.t !== before[k]?.t && m?.[k] && now.t >= m[k]!.t) delete m[k];
+      if (!now || now.t === before[k]?.t) continue;
+      if (known && now.w !== zb.principal) {
+        const n = now.v.stops?.length ?? 0;
+        notice.textContent = `${now.w} sent ${r.name} to ${now.v.to.label}${n ? ` via ${n} stop(s)` : ''}`;
+        // Someone else decided: what this screen was preparing for the truck is stale now.
+        draft.delete(r.id);
+      }
+      if (m?.[k] && now.t >= m[k]!.t) delete m[k];
     }
     if (m && !Object.keys(m).length) mine.delete(r.id);
   }
@@ -154,7 +153,7 @@ async function writePlan(id: string): Promise<void> {
   await zb.mutate('trucks', 'UPDATE', { id }, { plan: merged });
 }
 
-function setRegister<K extends keyof Plan>(id: string, key: K, v: NonNullable<Plan[K]>['v']): void {
+function setRegister(id: string, key: 'leg', v: Leg): void {
   const m = mine.get(id) ?? {};
   (m as any)[key] = { v, t: zb.stamp(), w: zb.principal };
   mine.set(id, m);
@@ -390,7 +389,7 @@ setInterval(() => {
     const t = trucks.get(id);
     const at = t && whereIs(t);
     if (at) mk.setLatLng(at);
-    mk.getElement()?.classList.toggle('hot', alarmOf(id));
+    mk.getElement()?.classList.toggle('hot', alarmOf(id) !== null);
     // Its text only: Leaflet's own update() would pan the map back to it every second.
     const temps = mk.isPopupOpen() && mk.getPopup()!.getElement()?.querySelector('.temps');
     if (temps) temps.innerHTML = temperatureText(id);
@@ -959,13 +958,10 @@ try {
 }
 const tConnected = performance.now();
 online = true;
-startTemperatures({
-  ask: (after) => zb.request('query._default.temperatures', { after }),
+startTemperatures(zb, {
   trucks: () => [...trucks.values()],
   selected: () => selected,
   select: selectTruck,
-  target: (id) => viewPlan(id).temp?.v,
-  setTarget: (id, v) => setRegister(id, 'temp', v),
 });
 zb.onChange('charge_points', () => { void drawChargers(); });
 zb.onChange('places', () => { void drawChargers(); });
