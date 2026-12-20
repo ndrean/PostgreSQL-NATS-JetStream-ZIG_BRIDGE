@@ -1856,8 +1856,10 @@ fn scopedLeafAllows(a: std.mem.Allocator, topo: *const topology_mod.Topology, do
             const hub = try jsApiPrefix(a, domain);
             for ([_][]const u8{ try std.fmt.allocPrint(a, "OBJ_{s}{s}", .{ topo.generation_bucket_prefix, t }), try std.fmt.allocPrint(a, "KV_{s}_leaf_{s}", .{ topo.kv_generations, t }) }) |stream| {
                 pubs = try mergeJsonLists(a, pubs, try std.fmt.allocPrint(a, "\"{s}CONSUMER.CREATE.{s}\",\"{s}CONSUMER.CREATE.{s}.>\",\"{s}STREAM.INFO.{s}\"", .{ hub, stream, hub, stream, hub, stream }));
-                // NATS 2.15 qualifies mirror API replies by domain/account/stream.
-                subs = try mergeJsonLists(a, subs, try std.fmt.allocPrint(a, "\"$JSC.R.{s}.*.{s}.>\"", .{ domain.?, stream }));
+                // NATS 2.15 qualifies mirror API replies by domain/account/stream. The domain is the
+                // hub's up to 2.15.3 and the leaf's own from 2.15.4 (nats-server #8973), which the mint
+                // does not know: any domain. The stream, which names the tenant, is the boundary.
+                subs = try mergeJsonLists(a, subs, try std.fmt.allocPrint(a, "\"$JSC.R.*.*.{s}.>\"", .{stream}));
             }
         }
     }
@@ -1941,7 +1943,10 @@ test "restricted leaf permissions bind tenants, principals, replies and mirror d
     try std.testing.expect(!allowedBy(link.sub_json, "$ZB.MIRROR.edge2.M.random"));
     try std.testing.expect(!allowedBy(link.sub_json, "$JS.M.other"));
     try std.testing.expect(!allowedBy(link.sub_json, "mutation_ack.edge2.alice.random"));
-    try std.testing.expect(!allowedBy(link.sub_json, "$JSC.R.hub.account.OBJ_gen-other.consumer.random"));
+    for ([_][]const u8{ "hub", "leaf" }) |d| { // the reply's domain before and from nats-server 2.15.4
+        try std.testing.expect(allowedBy(link.sub_json, try std.fmt.allocPrint(aa, "$JSC.R.{s}.account.OBJ_gen-acme.consumer.random", .{d})));
+        try std.testing.expect(!allowedBy(link.sub_json, try std.fmt.allocPrint(aa, "$JSC.R.{s}.account.OBJ_gen-other.consumer.random", .{d})));
+    }
     const keeper = try scopedKeeperAllows(aa, "hub", "edge1", &.{"acme"});
     try std.testing.expect(allowedBy(keeper.pub_json, "$JS.API.STREAM.CREATE.OBJ_gen-acme"));
     try std.testing.expect(!allowedBy(keeper.pub_json, "$JS.API.STREAM.CREATE.OBJ_gen-other"));

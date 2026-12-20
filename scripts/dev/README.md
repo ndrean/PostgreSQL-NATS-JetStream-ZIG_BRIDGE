@@ -19,7 +19,7 @@ Do these once per machine, in this order. Each line says what breaks when it is 
 - [ ] Python 3.15 for the scenario venv (`brew install python@3.15`). The minimum supported version is 3.14 because `serve` imports `compression.zstd`.
 - [ ] `pnpm` and Node, then `cd zb-client-ts && pnpm install` (for `outbox_*`, `reconcile`, `hub_fallback`, `jwt_renew`) and `cd examples/04-node-consumer && pnpm install` (the Node worker of `migrate_both`, `column_flood`, `rekey_*` and others).
 - [ ] The `.env.bridge` of the repository, with `DATABASE_READER_URL` and `DATABASE_WRITER_URL` pointing at `127.0.0.1:5432`.
-- [ ] Optional: the leaf image for `leaf_security`: `docker build -t zebridge-leaf-nats:2.15.0-security deploy/compose/leaf`.
+- [ ] Optional: the leaf image for `leaf_security`: `docker build -t zebridge-leaf-nats:2.15.4-security deploy/compose/leaf`.
 
 ## Setup, in this order
 

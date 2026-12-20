@@ -1566,6 +1566,13 @@ pub const GenerationProducer = struct {
             build_full = true;
             chain_absent = true; // the same path: nothing recorded can be built on
         }
+        // The same power loss on the object store, flushed on its own timer too: the bookkeeping below
+        // lists what it recorded, so a lost object would stay in every manifest, and no client could seed.
+        if (!chain_absent and last_gen > 0) if (self.lostObject(alloc, bkc, js, tenant, table)) |gone| {
+            log.warn("🧬 '{s}'/'{s}': {s} is recorded in PostgreSQL and NATS no longer holds it (acknowledged writes lost) — forcing a full", .{ tenant, table, gone });
+            build_full = true;
+            chain_absent = true;
+        };
         // §10lw: the same on the shared route — a returning client of a tenant table must
         // splice on CDC_PUBLIC too. A chain cut before the field existed (prev -1) on a
         // tenant table is re-cut once, so every tenant manifest carries it.
@@ -1991,14 +1998,16 @@ pub const GenerationProducer = struct {
         // (its row does not exist yet — see the ordering note above).
         var full_gen_m: i64 = 0;
         var full_cutoff_m: []const u8 = "";
-        // Retire BEFORE rendering: the manifest below is built from the rows that survive.
-        try pruneChain(alloc, bkc, &store, tenant_z, table_z, table, keepFrom(gen, self.chain_depth, if (build_full) gen else last_full_gen), self.retire_grace_s, self.retire_windows, self.checkpoint_s > 0, if (build_full) gen else 0);
+        // Retire BEFORE rendering: the manifest below is built from the rows that survive. Of a chain NATS
+        // lost, none.
+        const keep_gen = if (chain_absent) last_gen else keepFrom(gen, self.chain_depth, if (build_full) gen else last_full_gen);
+        try pruneChain(alloc, bkc, &store, tenant_z, table_z, table, keep_gen, self.retire_grace_s, self.retire_windows, self.checkpoint_s > 0, if (build_full) gen else 0);
         var deltas_json: std.ArrayList(u8) = .empty;
         // §10ja: whether the base this manifest names was cut in key order — a client
         // then applies it without staging. Objects cut before 2026-09-25 were not.
         var full_sorted_m = false;
         {
-            const keep_from = try utils.allocPrintZ(alloc, "{d}", .{keepFrom(gen, self.chain_depth, if (build_full) gen else last_full_gen)});
+            const keep_from = try utils.allocPrintZ(alloc, "{d}", .{keep_gen});
             const params = [_]?[*:0]const u8{ tenant_z.ptr, table_z.ptr, keep_from.ptr };
             const res = try queryOne(bkc, "SELECT gen, cutoff_version::text, COALESCE(prev_cutoff::text, ''), has_full, delta_sorted, full_sorted " ++
                 "FROM public.zebridge_generations WHERE tenant=$1 AND tbl=$2 AND gen > $3 AND retired_at IS NULL ORDER BY gen", &params);
@@ -2236,6 +2245,46 @@ pub const GenerationProducer = struct {
     /// last full), tombstones included — the incremental chain's middle level.
     pub const JobKind = enum { full, checkpoint };
     pub const FullJob = struct { tenant: []const u8, table: []const u8, vcol: []const u8, tcol: []const u8, tenant_col: []const u8, kind: JobKind = .full };
+
+    /// The name of a chain object PostgreSQL records and the store does not hold, or null (also when NATS
+    /// does not answer). A power loss takes the END of the object stream, so the newest of each kind is
+    /// enough while this process watches the pair; on its first pass, every one. The description is
+    /// published after the chunks: where it survived, they did.
+    fn lostObject(self: *GenerationProducer, alloc: std.mem.Allocator, bkc: *c.PGconn, js: *nats.JetStream, tenant: []const u8, table: []const u8) ?[]const u8 {
+        return self.findLostObject(alloc, bkc, js, tenant, table) catch |err| {
+            log.debug("🧬 '{s}'/'{s}': the chain's objects were not checked ({s})", .{ tenant, table, @errorName(err) });
+            return null;
+        };
+    }
+
+    fn findLostObject(self: *GenerationProducer, alloc: std.mem.Allocator, bkc: *c.PGconn, js: *nats.JetStream, tenant: []const u8, table: []const u8) !?[]const u8 {
+        const first_pass = blk: {
+            const key = try std.fmt.allocPrint(alloc, "{s}.{s}", .{ tenant, table });
+            self.cuts_lock.lock();
+            defer self.cuts_lock.unlock();
+            break :blk !self.cuts.contains(key);
+        };
+        const params = [_]?[*:0]const u8{ (try alloc.dupeSentinel(u8, tenant, 0)).ptr, (try alloc.dupeSentinel(u8, table, 0)).ptr };
+        const res = try queryOne(bkc, "SELECT gen, incarnation, prev_cutoff IS NOT NULL, has_full, has_checkpoint " ++
+            "FROM public.zebridge_generations WHERE tenant=$1 AND tbl=$2 AND retired_at IS NULL ORDER BY gen DESC", &params);
+        defer c.PQclear(res);
+        const bucket = try std.fmt.allocPrint(alloc, "{s}{s}", .{ self.topo.generation_bucket_prefix, tenant });
+        var osm = js.objectStoreManager();
+        var store = osm.openStore(bucket) catch |err| return if (err == error.StoreNotFound or err == error.StreamNotFound) bucket else err;
+        defer store.deinit();
+        for ([_][]const u8{ "delta", "full", "ckpt" }, 2..) |kind, col| {
+            for (0..@intCast(c.PQntuples(res))) |i| {
+                if (c.PQgetvalue(res, @intCast(i), @intCast(col))[0] != 't') continue;
+                const gen = try std.fmt.parseInt(i64, std.mem.span(c.PQgetvalue(res, @intCast(i), 0)), 10);
+                const inc = try std.fmt.parseInt(i64, std.mem.span(c.PQgetvalue(res, @intCast(i), 1)), 10);
+                const name = try objName(alloc, table, inc, gen, kind);
+                var info = store.info(name) catch |err| return if (err == error.ObjectNotFound) name else err;
+                info.deinit();
+                if (!first_pass) break;
+            }
+        }
+        return null;
+    }
 
     fn pairKey(buf: []u8, tenant: []const u8, table: []const u8) ?[]const u8 {
         return std.fmt.bufPrint(buf, "{s}.{s}", .{ tenant, table }) catch null;

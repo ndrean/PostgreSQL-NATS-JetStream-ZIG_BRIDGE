@@ -26,7 +26,7 @@ zb_respond: "{{ '/usr/bin' if zb_pkg_libzb | bool else '/usr/local/bin' }}/zb-re
 
 # Downloaded on the server. arch: amd64 or arm64.
 zb_arch: amd64
-nats_version: "2.15.0"   # what the VPS runs
+nats_version: "2.15.4"   # a leaf needs a link credential minted by 0.3.4 or later (LEAF_NODES.md)
 duckdb_version: "1.5.5"
 
 letsencrypt_email: "you@example.com"
