@@ -982,8 +982,7 @@ pub const EventProcessor = struct {
             // 2. Watchdog: Hard timeout if flush thread is completely stuck (NATS client hung)
             {
                 if (nanoNow() - timer_start > watchdog_timeout_ns) {
-                    log.err("🔴 FATAL: Flush thread blocked for >30s without setting fatal_error", .{});
-                    log.err("    This indicates NATS client library is hung. Forcing shutdown.", .{});
+                    log.err("🔴 FATAL: ring full for >30s without a publish (NATS unavailable or hung) - shutting down; the replication slot replays what was not acknowledged", .{});
                     self.batch_publisher.fatal_error.store(true, .seq_cst);
                     return error.FlushThreadStalled;
                 }

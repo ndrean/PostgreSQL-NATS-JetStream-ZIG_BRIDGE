@@ -63,6 +63,13 @@ BEGIN
     -- a bug — the budget is a rule in PG, not prose. The bridge checks the arithmetic at
     -- every boot (preflight's 🔌 line).
     ALTER ROLE ${POSTGRES_WRITER_USER} CONNECTION LIMIT 45;
+    -- A machine that dies closes nothing: PostgreSQL keeps its sessions, counted against the limit
+    -- above, until its keepalives give up (hours by the OS default). Dropped here after 60 s without
+    -- an answer, as the bridge does from its side (config.zig tcp_keepalives_*). Not an idle timeout:
+    -- a live peer answers the probes.
+    ALTER ROLE ${POSTGRES_WRITER_USER} SET tcp_keepalives_idle = 30;
+    ALTER ROLE ${POSTGRES_WRITER_USER} SET tcp_keepalives_interval = 10;
+    ALTER ROLE ${POSTGRES_WRITER_USER} SET tcp_keepalives_count = 3;
 END;
 $$;
 

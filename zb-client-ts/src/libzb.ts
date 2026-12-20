@@ -411,6 +411,10 @@ class LedgerKeys {
 /// rides in the schema descriptor.
 const WRITE_TIMEOUT_MS = 10_000;
 
+/// The window over which a fleet's devices re-create their tail consumers after a reconnect
+/// (libzb `reconnect_spread_ms`).
+const RECONNECT_SPREAD_MS = 10_000;
+
 /// Watch a KV bucket through a plain pull consumer instead of `kv.watch()` — the
 /// ordered-push consumer `kv.watch()` uses leaks a consumer per reset under this
 /// server's grant set (NOTES.md §1.14). Same semantics the callers rely on:
@@ -1589,7 +1593,12 @@ export class ZeBridge {
                 if (this.resyncing) continue;
                 this.resyncing = true;
                 this.appendLog('SYS', 'NATS reconnected — scheduling outbox recovery and re-syncing streams', 'INFO');
-                void this.subscribeStreams().catch(() => {}).finally(() => { this.resyncing = false; });
+                // The re-sync re-creates every tail consumer, after a random part of the spread
+                // (libzb `reconnectHold`): a NATS restart forgets them all, and a fleet that asks
+                // at once times out on the JetStream API. The old tails deliver meanwhile.
+                const hold = Math.floor(Math.random() * RECONNECT_SPREAD_MS);
+                this.appendLog('SYS', `reconnected — consumers re-open in ${hold} ms (spread over ${RECONNECT_SPREAD_MS / 1000} s so a fleet does not ask NATS at once)`, 'INFO');
+                void new Promise((r) => setTimeout(r, hold)).then(() => this.subscribeStreams()).catch(() => {}).finally(() => { this.resyncing = false; });
               } else if (t === 'disconnect') {
                 this.naturallyConnected = false;
                 this.emitStatus('disconnected');
@@ -1781,12 +1790,22 @@ export class ZeBridge {
     try { await this.run(`ALTER TABLE _zebridge_generations ADD COLUMN seed_epoch INTEGER NOT NULL DEFAULT 0`); } catch { /* present */ }
     try { await this.run(`ALTER TABLE _zebridge_stream_seq ADD COLUMN created TEXT`); } catch { /* present */ }
     try { await this.run(`ALTER TABLE _zebridge_stream_seq ADD COLUMN born_empty INTEGER`); } catch { /* present */ }
+    // The `Nats-Msg-Id` of the applied message at `last_id_seq`; it speaks for the position only while
+    // `last_id_seq = last_seq` (a cut or a delta moves the position without a message). The gap rule
+    // fetches the message at the position and compares: NATS that lost its last writes (a power loss
+    // before its fsync) hands their sequence numbers to new messages (nats_power_loss.py).
+    try { await this.run(`ALTER TABLE _zebridge_stream_seq ADD COLUMN last_id TEXT`); } catch { /* present */ }
+    try { await this.run(`ALTER TABLE _zebridge_stream_seq ADD COLUMN last_id_seq ${this.dialect.int64}`); } catch { /* present */ }
     // §10jc: the seed gate persisted with its watermark (it died with the process: a
     // client killed after a re-seed re-applied, on relaunch, what its chain already
     // carried in newer versions).
     try { await this.run(`ALTER TABLE _zebridge_generations ADD COLUMN seed_seq ${this.dialect.int64}`); } catch { /* present */ }
     try { await this.run(`ALTER TABLE _zebridge_generations ADD COLUMN seed_stream TEXT`); } catch { /* present */ }
     try { await this.run(`ALTER TABLE _zebridge_generations ADD COLUMN shared_seed_seq ${this.dialect.int64}`); } catch { /* present */ }
+    // The ids of the messages at the two cuts (the manifest's `cutoff_id`, `shared_cutoff_id`): a position
+    // taken from a cut has applied no message, and is checked against these (`sameMessageAt`).
+    try { await this.run(`ALTER TABLE _zebridge_generations ADD COLUMN seed_id TEXT`); } catch { /* present */ }
+    try { await this.run(`ALTER TABLE _zebridge_generations ADD COLUMN shared_seed_id TEXT`); } catch { /* present */ }
 
     for (const r of await this.run(`SELECT stream, created, born_empty FROM _zebridge_stream_seq WHERE created IS NOT NULL`)) {
       this.streamCreated.set(String(r.stream), String(r.created));
@@ -4887,9 +4906,11 @@ export class ZeBridge {
         this.hlcFloor = maxVersion(this.hlcFloor, normalizeVersion(pgTsToWire(manifest.cutoff_version)));
       }
     };
-    const upsert = `INSERT INTO _zebridge_generations (tbl, watermark, cutoff_lsn, seed_epoch, seed_seq, seed_stream, shared_seed_seq) VALUES (?, ?, ?, ?, ?, ?, ?)
+    const upsert = `INSERT INTO _zebridge_generations (tbl, watermark, cutoff_lsn, seed_epoch, seed_seq, seed_stream, shared_seed_seq, seed_id, shared_seed_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(tbl) DO UPDATE SET watermark = excluded.watermark, cutoff_lsn = excluded.cutoff_lsn, seed_epoch = excluded.seed_epoch,
-         seed_seq = excluded.seed_seq, seed_stream = excluded.seed_stream, shared_seed_seq = excluded.shared_seed_seq`;
+         seed_seq = excluded.seed_seq, seed_stream = excluded.seed_stream, shared_seed_seq = excluded.shared_seed_seq,
+         seed_id = excluded.seed_id, shared_seed_id = excluded.shared_seed_id`;
+    const cutIds = [manifest.cutoff_id ?? null, manifest.shared_cutoff_id ?? null];
     if (fenceRun) {
       await this.pruneInboxSeeded(table, seedLsn);
       // The completion DECISION is one exclusive section, on the chain the PREPARE uses: which participants are still owed, the
@@ -4915,7 +4936,7 @@ export class ZeBridge {
         const lapsed = joint && othersOwed === 0 ? await this.jointLapsed(table) : [];
         await this.transaction(async (txExec) => {
           await txExec(upsert, table, manifest.cutoff_version, seedLsn, state.seedEpoch ?? 0,
-            gated ? proof.gateSeq : null, gated ? manifest.cdc_stream : null, proof.sharedSeq);
+            gated ? proof.gateSeq : null, gated ? manifest.cdc_stream : null, proof.sharedSeq, ...cutIds);
           await this.installStamp(txExec, table, manifest);
           await txExec(`DELETE FROM _zebridge_fence WHERE tbl = ?`, table);
           await txExec(`DELETE FROM _zebridge_joint_done WHERE tbl = ?`, table);
@@ -4952,7 +4973,7 @@ export class ZeBridge {
       setAnchor();
       await this.pruneInboxSeeded(table, state.lsn);
       await this.transaction(async (txExec) => {
-        await txExec(upsert, table, manifest.cutoff_version, state.lsn, state.seedEpoch ?? 0, state.seedSeq ?? null, state.seedStream ?? null, proof.sharedSeq);
+        await txExec(upsert, table, manifest.cutoff_version, state.lsn, state.seedEpoch ?? 0, state.seedSeq ?? null, state.seedStream ?? null, proof.sharedSeq, ...cutIds);
         await this.installStamp(txExec, table, manifest);
       });
     }
@@ -4990,7 +5011,7 @@ export class ZeBridge {
       if (typeof man.cutoff_seq === 'number' && man.cutoff_seq >= 0 && man.cdc_stream) {
         try {
           const jsm = await this.transport.jetstreamManager(this.nc!, this.jsOpts());
-          const info = await jsm.streams.info(man.cdc_stream);
+          const [info, rewritten] = await Promise.all([jsm.streams.info(man.cdc_stream), this.cutRewritten(jsm, man.cdc_stream, man.cutoff_seq, man.cutoff_id)]);
           const st = info.state;
           const first = st.first_seq;
           ownLast = st.last_seq;
@@ -5015,6 +5036,11 @@ export class ZeBridge {
             this.appendLog('SYS', `${table}: chain g${man.gen} predates the stream (cutoff seq ${man.cutoff_seq} < first ${first} on ${man.cdc_stream}) — the events between are gone; waiting for the producer's next generation`, 'WARNING');
             return null;
           }
+          // A cut below the oldest message is pruned, not rewritten: the splice test above is its judge.
+          if (rewritten && ownReplayable && man.cutoff_seq >= first) {
+            this.appendLog('SYS', `${table}: chain g${man.gen} was cut at ${man.cutoff_seq} on ${man.cdc_stream}, where NATS now holds another message — waiting for the producer's next generation`, 'WARNING');
+            return null;
+          }
         } catch { /* stream info unavailable — the gap rule at the next connect covers it */ }
       }
       // §10lw: the same splice test on the SHARED route — the open-tenant rows of a tenant
@@ -5027,11 +5053,15 @@ export class ZeBridge {
         try {
           await this.fault('shared_lookup');
           const jsm = await this.transport.jetstreamManager(this.nc!, this.jsOpts());
-          const info = await jsm.streams.info(man.shared_cdc_stream);
+          const [info, rewritten] = await Promise.all([jsm.streams.info(man.shared_cdc_stream), this.cutRewritten(jsm, man.shared_cdc_stream, man.shared_cutoff_seq, man.shared_cutoff_id)]);
           const nowCreated = String((info as { created?: unknown }).created ?? '');
           if (!(man.shared_cdc_stream_created && nowCreated && man.shared_cdc_stream_created !== nowCreated)) {
             if (man.shared_cutoff_seq + 1 < info.state.first_seq) {
               this.appendLog('SYS', `${table}: chain g${man.gen} predates ${man.shared_cdc_stream} (shared cut ${man.shared_cutoff_seq} < first ${info.state.first_seq}) — its open-tenant rows between are gone; waiting for the producer's next generation`, 'WARNING');
+              return null;
+            }
+            if (rewritten && man.shared_cutoff_seq >= info.state.first_seq) {
+              this.appendLog('SYS', `${table}: chain g${man.gen} was cut at ${man.shared_cutoff_seq} on ${man.shared_cdc_stream}, where NATS now holds another message — waiting for the producer's next generation`, 'WARNING');
               return null;
             }
             sharedSeq = man.shared_cutoff_seq;
@@ -5298,6 +5328,7 @@ export class ZeBridge {
       return;
     }
 
+    this.msgCheckOff = false;
     // 1. Gap detection — asked of EVERY stream this client reads: a gap in any of
     // them means missing rows, and checking only one looks like an empty table.
     try {
@@ -5313,7 +5344,13 @@ export class ZeBridge {
         const knownCreated = this.streamCreated.get(streamName);
         const recreated = !!knownCreated && created !== '' && knownCreated !== created;
         if (recreated) this.appendLog('SYNC', `${streamName}: stream recreated (created ${created}, was ${knownCreated}) — position ${streamGaps[streamName].stored} reset`);
-        const restartedNow = recreated || streamGaps[streamName].stored > info.state.last_seq;
+        // Rewritten: same stream, but the message at the position is not the one applied (NATS lost
+        // acknowledged writes and grew back over them; `stored > last_seq` misses it once it has).
+        const stored0 = streamGaps[streamName].stored;
+        const rewritten = !recreated && stored0 > 0 && stored0 >= info.state.first_seq && stored0 <= info.state.last_seq
+          && (await this.sameMessageAt(jsm, streamName, stored0)) === false;
+        if (rewritten) this.appendLog('SYNC', `${streamName}: stream rewritten (the message at position ${stored0} is not the one applied) — position reset`, 'GAP');
+        const restartedNow = recreated || rewritten || streamGaps[streamName].stored > info.state.last_seq;
         // core.streamHasGap's exception: the identity was recorded on a stream that had never held a message, and it is
         // that stream still. Never after a restart, whatever the stream looks like now.
         streamGaps[streamName].bornEmpty = !restartedNow && !!knownCreated && this.streamBornEmpty.has(streamName);
@@ -5321,7 +5358,7 @@ export class ZeBridge {
           // The feed restarted under us: the position is meaningless in the new
           // numbering. Reset it, or fullPredates reads the fresh chain's small
           // cutoff_seq as "older than where I am" and skips the full this gap needs.
-          this.appendLog('SYNC', `${streamName}: stream restarted (position ${streamGaps[streamName].stored} beyond last_seq ${info.state.last_seq}) — position reset`, 'GAP');
+          if (!rewritten) this.appendLog('SYNC', `${streamName}: stream restarted (position ${streamGaps[streamName].stored} beyond last_seq ${info.state.last_seq}) — position reset`, 'GAP');
           streamGaps[streamName].stored = 0;
           this.globalSyncState.seq[streamName] = 0;
           this.restarted.add(streamName);
@@ -5741,10 +5778,22 @@ export class ZeBridge {
           // deletes, a replica that disagreed until reopened.
           let lastSeen = last;
           let holeFound = false;
+          const healFromChain = () => {
+            if (this.resyncing) return;
+            this.resyncing = true;
+            const wait = this.gapBackoffMs;
+            void (async () => {
+              if (wait > 0) await new Promise((r) => setTimeout(r, wait));
+              await this.subscribeStreams();
+            })().catch(() => {}).finally(() => { this.resyncing = false; });
+          };
           while (this.nc && !superseded()) {
           if (!curIter) {
             attempt++;
             await new Promise((r) => setTimeout(r, 1000));
+            // A reconnect's re-sync is coming and re-opens this tail: opening it here as well
+            // doubled the consumers, all asked for at once.
+            while (this.resyncing && !superseded()) await new Promise((r) => setTimeout(r, 1000));
             if (superseded()) break;
             try {
               const resumeFrom = this.globalSyncState.seq[streamName] ?? 0;
@@ -5762,13 +5811,24 @@ export class ZeBridge {
               curName = ci2.name;
               const consumer2 = await js.consumers.get(streamName, ci2.name);
               curPending = ci2.num_pending ?? null;
+              // A hub can lose its last writes with this connection up (behind a leaf only the consumers
+              // vanish): a tail at the old position would skip what took the lost sequence numbers. Asked
+              // AFTER the consumer opened: the hub answers by then, so a hub still starting is not a
+              // skipped check (nats_power_loss.py run_leaf).
+              this.msgCheckOff = false;
+              if (resumeFrom > 0 && (await this.sameMessageAt(jsm, streamName, resumeFrom)) === false) {
+                this.appendLog('SYNC', `${streamName}: stream rewritten under an open connection (the message at position ${resumeFrom} is not the one applied) — healing from the chain`, 'GAP');
+                healFromChain();
+                break;
+              }
               curIter = await consumer2.consume();
               if (superseded()) { curIter.stop(); break; }
               lastSeen = resumeFrom;
               this.appendLog('SYS', `${streamName}: tail recreated (attempt ${attempt}) from seq ${resumeFrom}, ${curPending ?? '?'} pending`, 'WARNING');
             } catch (e) {
               this.appendLog('SYS', `${streamName}: tail recreate failed (${e}) — retrying`, 'ERROR');
-              await new Promise((r) => setTimeout(r, 4000));
+              // 2–6 s at random: tails that failed together must not retry together.
+              await new Promise((r) => setTimeout(r, 2000 + Math.random() * 4000));
               continue;
             }
           }
@@ -5871,6 +5931,13 @@ export class ZeBridge {
                 this.appendLog('SQLITE', `Failed to persist ${streamName} position: ${e}`, 'ERROR');
               }
             }
+            const atPosition = toAck.find((m) => m.seq === maxSeq && m.seq === this.globalSyncState.seq[streamName]);
+            const posId = atPosition?.headers?.get?.('Nats-Msg-Id');
+            if (posId) {
+              try {
+                await this.run(`UPDATE _zebridge_stream_seq SET last_id = ?, last_id_seq = ? WHERE stream = ? AND last_seq = ?`, posId, maxSeq, streamName, maxSeq);
+              } catch { /* the check is skipped for this position, never failed */ }
+            }
             if (mt && mc) {
               const inTarget = toAck.filter((m) => (m.seq ?? 0) <= mt.target);
               mc.messages = inTarget.length;
@@ -5947,13 +6014,17 @@ export class ZeBridge {
                   numPending: pending, numAckPending: ci?.num_ack_pending ?? 1,
                   deliveredCount: ci?.delivered?.consumer_seq ?? 1, delivered: ci?.delivered?.stream_seq ?? Number.MAX_SAFE_INTEGER,
                 });
-                if (to > (this.globalSyncState.seq[streamName] ?? 0)) {
+                // No message is applied there: the position takes the id of the one the stream holds, or it
+                // could not be checked later; with none there any more, it stays.
+                const id = to > stored ? await this.messageIdAt(jsm, streamName, to) : null;
+                if (superseded()) return;
+                if (id !== '' && to > (this.globalSyncState.seq[streamName] ?? 0)) {
                   this.globalSyncState.seq[streamName] = to;
                   lastSeen = Math.max(lastSeen, to);
                   await this.run(
-                    `INSERT INTO _zebridge_stream_seq (stream, last_seq) VALUES (?, ?)
-                     ON CONFLICT(stream) DO UPDATE SET last_seq = excluded.last_seq`,
-                    streamName, to,
+                    `INSERT INTO _zebridge_stream_seq (stream, last_seq, last_id, last_id_seq) VALUES (?, ?, ?, ?)
+                     ON CONFLICT(stream) DO UPDATE SET last_seq = excluded.last_seq, last_id = excluded.last_id, last_id_seq = excluded.last_id_seq`,
+                    streamName, to, id, to,
                   );
                   await this.spendFrontiers(streamName, to);
                 }
@@ -6056,14 +6127,7 @@ export class ZeBridge {
             // The position stays below the hole, so the gap rule sees it: the resync
             // seeds what rides this stream and opens a fresh tail from there. This
             // loop ends — two tails on one stream would race the position.
-            if (!this.resyncing) {
-              this.resyncing = true;
-              const wait = this.gapBackoffMs;
-              void (async () => {
-                if (wait > 0) await new Promise((r) => setTimeout(r, wait));
-                await this.subscribeStreams();
-              })().catch(() => {}).finally(() => { this.resyncing = false; });
-            }
+            healFromChain();
             break;
           }
           this.appendLog('SYS', `${streamName}: tail ended — recreating from the stored position`, 'WARNING');
@@ -6090,6 +6154,51 @@ export class ZeBridge {
   }
 
   // ── the write path (PROTOCOL.md §7) ───────────────────────────────────────
+
+  /// `messageIdAt` was refused or unanswered: not asked again before the next pass.
+  private msgCheckOff = false;
+
+  /// The `Nats-Msg-Id` at `seq`: '' when the stream holds no message there, null when it cannot be told
+  /// (no direct get, the read refused or unanswered). The first refusal turns the check off until the next
+  /// pass, and says so: a hub without the grant must not look healthy.
+  private async messageIdAt(jsm: any, stream: string, seq: number): Promise<string | null> {
+    if (this.msgCheckOff || !jsm.direct?.getMessage) return null;
+    try {
+      const m = await jsm.direct.getMessage(stream, { seq });
+      return m ? (m.header?.get?.('Nats-Msg-Id') || null) : '';
+    } catch (e: any) {
+      if (e?.code === '404' || e?.code === 404 || /no message found|not found/i.test(String(e?.message ?? e))) return '';
+      if (!this.msgCheckOff) this.appendLog('SYNC', `${stream}: the message at ${seq} cannot be read (${e?.message ?? e}) — a stream NATS rewrote after a power loss would go unnoticed; the hub's client grants may need bridge --init-nats --update`, 'WARNING');
+      this.msgCheckOff = true;
+      return null;
+    }
+  }
+
+  /// Is the message at the position still the one this client applied, or was seeded at? Null when it
+  /// cannot tell: the check is then skipped, never failed.
+  private async sameMessageAt(jsm: any, stream: string, seq: number): Promise<boolean | null> {
+    let want: string | undefined;
+    try {
+      const r = (await this.run(`SELECT last_id FROM _zebridge_stream_seq WHERE stream = ? AND last_seq = ? AND last_id_seq = ?`, stream, seq, seq))[0];
+      want = r?.last_id ?? undefined;
+      // No message applied there: the position is a seeded chain's cut, whose message the manifest named.
+      want ??= (await this.run(`SELECT seed_id FROM _zebridge_generations WHERE seed_stream = ? AND seed_seq = ? AND seed_id IS NOT NULL`, stream, seq))[0]?.seed_id;
+      if (stream === this.config.grammar.cdc_streams?.public)
+        want ??= (await this.run(`SELECT shared_seed_id FROM _zebridge_generations WHERE shared_seed_seq = ? AND shared_seed_id IS NOT NULL`, seq))[0]?.shared_seed_id;
+    } catch { return null; }
+    if (!want) return null;
+    const got = await this.messageIdAt(jsm, stream, seq);
+    return got === null ? null : got === want;
+  }
+
+  /// Does the stream hold another message, or none, where a chain was cut? Such a chain must not be seeded:
+  /// its cut is a number of the stream as it was before NATS lost its end, and the events written since
+  /// under the numbers up to it would be skipped. False when it cannot be told.
+  private async cutRewritten(jsm: any, stream: string, cut: number, id?: string): Promise<boolean> {
+    if (!id || cut < 1) return false;
+    const got = await this.messageIdAt(jsm, stream, cut);
+    return got !== null && got !== id;
+  }
 
   /// The verdicts this client MISSED — published while it was offline, or before this
   /// process existed (PROTOCOL §7.4b). The outbox knows every msg_id it awaits and a

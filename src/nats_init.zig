@@ -357,6 +357,11 @@ fn roleAllows(
     try P.add(&pubs, a, "{s}DIRECT.GET.KV_{s}.$KV.{s}.{{{{name()}}}}", .{ js_api, kv_tenants, kv_tenants });
     try P.add(&pubs, a, "{s}DIRECT.GET.OBJ_{s}{{{{tag(tenant)}}}}.>", .{ js_api, obj_pre });
     try P.add(&pubs, a, "{s}DIRECT.GET.OBJ_{s}{s}.>", .{ js_api, obj_pre, open });
+    // The message at the client's position, by sequence, at each reconnect: a stream NATS rewrote
+    // after a power loss hands old sequence numbers to new messages. Nothing new is read: the
+    // client's consumer already delivers every message of these two streams.
+    try P.add(&pubs, a, "{s}DIRECT.GET.{s}{{{{tag(tenant)}}}}", .{ js_api, cdc_pre });
+    try P.add(&pubs, a, "{s}DIRECT.GET.{s}", .{ js_api, cdc_pub });
     // §10hq: the ANSWER bucket of a tenant. A client READS it: an answer too large for
     // one message names an object, and the library fetches it so the host never sees the
     // difference. A responder also CREATES and WRITES it, below.
@@ -520,6 +525,8 @@ test "a seeding leaf: a device may read its seed in any domain, and only its see
     const owned = try topology_mod.loadEmbedded(aa);
     const cl = try roleAllowsFor(aa, &owned.topology, .client, "hub");
     try std.testing.expect(has(cl.pub_json, "$JS.*.API.DIRECT.GET.KV_generations.$KV.generations.{{tag(tenant)}}.>"));
+    try std.testing.expect(has(cl.pub_json, "$JS.hub.API.DIRECT.GET.CDC_{{tag(tenant)}}")); // the hub's stream only
+    try std.testing.expect(has(cl.pub_json, "$JS.hub.API.DIRECT.GET.CDC_PUBLIC"));
     try std.testing.expect(has(cl.pub_json, "$JS.*.API.CONSUMER.CREATE.OBJ_gen-{{tag(tenant)}}.>"));
     try std.testing.expect(has(cl.pub_json, "$JS.*.API.DIRECT.GET.OBJ_gen-_default.>"));
     // nothing else with the any-domain prefix: no CDC, no schemas, no writes, no admin
@@ -791,6 +798,11 @@ fn runDev(
         \\}}
         \\jetstream {{
         \\  store_dir: "{s}/nats-data"
+        \\  # Flush to disk every 5 s (nats-server's default is 2 min; it acknowledges before the flush).
+        \\  # The bridge confirms a WAL position to PostgreSQL only once NATS acknowledged it
+        \\  # CONFIRM_HOLD_MS (6 s) ago, so after a power loss the slot replays what NATS lost.
+        \\  # Keep it below that hold.
+        \\  sync_interval: "5s"
         \\  # Consumers per stream. Every device holds one on each stream it reads (the shared
         \\  # CDC_PUBLIC: one per device of every tenant), and a reconnect leaves the old one
         \\  # for two minutes. nats-server 2.15+ would cap it at 1000. The cap stays, against
@@ -1009,6 +1021,11 @@ fn runOperator(
         \\}}
         \\jetstream {{
         \\  store_dir: "{s}/nats-data"
+        \\  # Flush to disk every 5 s (nats-server's default is 2 min; it acknowledges before the flush).
+        \\  # The bridge confirms a WAL position to PostgreSQL only once NATS acknowledged it
+        \\  # CONFIRM_HOLD_MS (6 s) ago, so after a power loss the slot replays what NATS lost.
+        \\  # Keep it below that hold.
+        \\  sync_interval: "5s"
         \\  # Consumers per stream. Every device holds one on each stream it reads (the shared
         \\  # CDC_PUBLIC: one per device of every tenant), and a reconnect leaves the old one
         \\  # for two minutes. nats-server 2.15+ would cap it at 1000. The cap stays, against

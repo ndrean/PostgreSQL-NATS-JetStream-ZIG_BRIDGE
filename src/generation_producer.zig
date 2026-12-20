@@ -1489,6 +1489,7 @@ pub const GenerationProducer = struct {
                 break :blk .{ 0, name, 0, "" };
             }
         };
+        const cut_id = cutMsgId(alloc, js, cdc_stream, cutoff_seq);
         // §10lw: the SHARED cut. A tenant table's open-tenant rows ride CDC_PUBLIC (§10bq),
         // and this snapshot reads them too, so it proves CDC_PUBLIC up to ITS last
         // sequence, read here before the snapshot for the same reason as `cutoff_seq`.
@@ -1507,6 +1508,7 @@ pub const GenerationProducer = struct {
                 break :blk .{ 0, 0, "" };
             }
         };
+        const shared_cut_id = cutMsgId(alloc, js, self.topo.cdc_stream_public, shared_cut);
         // §10ei: the chain must OVERLAP the stream. A client that fell off the stream
         // seeds from the newest manifest and resumes at its cutoff_seq; when the stream
         // no longer holds that sequence (a size valve, a purge, an age under the floor
@@ -1524,6 +1526,10 @@ pub const GenerationProducer = struct {
         // dropped. The recorded generations live in another server's object store, so a
         // delta on top of them would point at nothing: the next cut is a full.
         var chain_absent = false;
+        // The manifest survived a NATS power loss and the CDC message its cut names did not (each stream
+        // flushes on its own timer): clients refuse it, and an unchanged table would never get another.
+        // A full: the chain's objects, flushed on a third timer, may be gone too.
+        var cut_rewritten = false;
         var prev_shared_cut: i64 = -1;
         const prev_cut: i64 = blk: {
             if (last_gen == 0) break :blk -1;
@@ -1547,11 +1553,18 @@ pub const GenerationProducer = struct {
             if (man.object.get("shared_cutoff_seq")) |v| if (v == .integer) {
                 prev_shared_cut = v.integer;
             };
+            cut_rewritten = cutRewritten(js, man, "cutoff", "", stream_created, stream_first) or
+                cutRewritten(js, man, "shared_cutoff", "shared_", shared_created, shared_first);
             break :blk if (man.object.get("cutoff_seq")) |v| (if (v == .integer) v.integer else -1) else -1;
         };
         if (chain_absent) {
             log.info("🧬 '{s}'/'{s}': g{d} is recorded in PostgreSQL but this NATS holds no manifest for it (a new NATS on the same slot, an older one, or a dropped bucket) — forcing a full", .{ tenant, table, last_gen });
             build_full = true;
+        }
+        if (cut_rewritten) {
+            log.warn("🧬 '{s}'/'{s}': chain g{d}'s cut names a message NATS no longer holds there (acknowledged writes lost, their sequence numbers reused) — forcing a full", .{ tenant, table, last_gen });
+            build_full = true;
+            chain_absent = true; // the same path: nothing recorded can be built on
         }
         // §10lw: the same on the shared route — a returning client of a tenant table must
         // splice on CDC_PUBLIC too. A chain cut before the field existed (prev -1) on a
@@ -2040,11 +2053,11 @@ pub const GenerationProducer = struct {
         // message left, and never applied what had been pruned (the firehose at 50k,
         // libzb opened 30 s in: 2,065 messages, a hole in the replica).
         const seq_frag: []const u8 = if (stream_created.len > 0)
-            try std.fmt.allocPrint(alloc, "\"cutoff_seq\":{d},\"cdc_stream\":\"{s}\",\"cdc_stream_created\":\"{s}\",", .{ cutoff_seq, cdc_stream, stream_created })
+            try std.fmt.allocPrint(alloc, "\"cutoff_seq\":{d},\"cdc_stream\":\"{s}\",\"cdc_stream_created\":\"{s}\",{s}", .{ cutoff_seq, cdc_stream, stream_created, try cutIdField(alloc, "cutoff_id", cut_id) })
         else
             "";
         const shared_frag: []const u8 = if (shared_created.len > 0)
-            try std.fmt.allocPrint(alloc, "\"shared_cutoff_seq\":{d},\"shared_cdc_stream\":\"{s}\",\"shared_cdc_stream_created\":\"{s}\",", .{ shared_cut, self.topo.cdc_stream_public, shared_created })
+            try std.fmt.allocPrint(alloc, "\"shared_cutoff_seq\":{d},\"shared_cdc_stream\":\"{s}\",\"shared_cdc_stream_created\":\"{s}\",{s}", .{ shared_cut, self.topo.cdc_stream_public, shared_created, try cutIdField(alloc, "shared_cutoff_id", shared_cut_id) })
         else
             "";
         const gc_frag: []const u8 = if (gc_watermark.len > 0)
@@ -2804,6 +2817,51 @@ const mp = struct {
         try out.appendSlice(a, b);
     }
 };
+
+/// The `Nats-Msg-Id` of the message at a cut. A client seeded there has applied no message, so this is
+/// what it compares at its next connect: a stream NATS rewrote after a power loss holds another message at
+/// that sequence (nats_power_loss.py). Null when the cut names no message (empty stream, pruned) or NATS
+/// does not answer: the manifest then ships without it, and the client skips the check.
+fn cutMsgId(alloc: std.mem.Allocator, js: *nats.JetStream, stream: []const u8, seq: u64) ?[]const u8 {
+    if (seq == 0) return null;
+    const m = js.getMsg(stream, .{ .seq = seq }) catch |err| {
+        log.debug("🧬 {s}: no message id for the cut at {d} ({s})", .{ stream, seq, @errorName(err) });
+        return null;
+    };
+    defer m.deinit();
+    return alloc.dupe(u8, m.headerGet("Nats-Msg-Id") orelse return null) catch null;
+}
+
+/// Does NATS hold another message, or none, where a manifest was cut? False when that cannot be told: no id
+/// in the manifest, another incarnation, a cut the stream pruned (the fall-off rule's case), no answer.
+fn cutRewritten(js: *nats.JetStream, man: std.json.Value, comptime cut: []const u8, comptime route: []const u8, created: []const u8, first: u64) bool {
+    const Get = struct {
+        fn text(m: std.json.Value, key: []const u8) []const u8 {
+            const v = m.object.get(key) orelse return "";
+            return if (v == .string) v.string else "";
+        }
+    };
+    const id = Get.text(man, cut ++ "_id");
+    const seq = man.object.get(cut ++ "_seq") orelse return false;
+    if (id.len == 0 or seq != .integer or seq.integer < 1 or seq.integer < first) return false;
+    if (!std.mem.eql(u8, Get.text(man, route ++ "cdc_stream_created"), created)) return false;
+    const m = js.getMsg(Get.text(man, route ++ "cdc_stream"), .{ .seq = @intCast(seq.integer) }) catch |err| return err == error.MessageNotFound;
+    defer m.deinit();
+    return !std.mem.eql(u8, m.headerGet("Nats-Msg-Id") orelse return false, id);
+}
+
+/// `"<name>":"<id>",` for the manifest, or nothing. Escaped: the id can carry a table's name.
+fn cutIdField(alloc: std.mem.Allocator, name: []const u8, id: ?[]const u8) ![]const u8 {
+    return std.fmt.allocPrint(alloc, "\"{s}\":{f},", .{ name, std.json.fmt(id orelse return "", .{}) });
+}
+
+test "cutIdField: absent is nothing, a quote is escaped" {
+    const a = std.testing.allocator;
+    try std.testing.expectEqualStrings("", try cutIdField(a, "cutoff_id", null));
+    const f = try cutIdField(a, "cutoff_id", "0/1-odd\"name");
+    defer a.free(f);
+    try std.testing.expectEqualStrings("\"cutoff_id\":\"0/1-odd\\\"name\",", f);
+}
 
 test "forgetUnpublishedCuts: a dropped table's pairs leave the edge watch, a published table's stay" {
     const a = std.testing.allocator;

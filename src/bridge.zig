@@ -7,6 +7,7 @@ const wal_stream = @import("wal_stream.zig");
 const pgoutput = @import("pgoutput.zig");
 const nats_publisher = @import("nats_publisher.zig");
 const batch_publisher = @import("batch_publisher.zig");
+const ConfirmGate = @import("confirm_gate.zig").ConfirmGate;
 const event_processor = @import("event_processor.zig");
 const replication_setup = @import("replication_setup.zig");
 const msgpack = @import("msgpack");
@@ -52,6 +53,7 @@ const diagnose_live = @import("diagnose_live.zig");
 // carrying `test` blocks must be listed here or its tests silently never run.
 comptime {
     _ = @import("ack_limit.zig");
+    _ = @import("confirm_gate.zig");
     _ = @import("admin_invite.zig");
     _ = @import("demo_invites.zig");
     _ = @import("http_respond.zig");
@@ -253,17 +255,42 @@ fn initNatsPublisher(
         io,
     );
     publisher.metrics = metrics;
+    publisher.stop = &should_stop;
     errdefer publisher.deinit();
 
     publisher.metrics = metrics;
-    publisher.connect() catch |err| {
-        log.err(
-            "🔴 Cannot reach NATS at {s}:{d} ({s}) — check NATS_URL. The bridge needs NATS at startup; it does not run degraded.",
-            .{ endpoint.host, endpoint.port, @errorName(err) },
-        );
-        return err;
+    // NATS not up yet (a reboot, a restart under its supervisor): wait for it, with the
+    // publisher's backoff, rather than exit. An exit here under systemd's default start limit
+    // (5 in 10 s) left the unit failed for good once NATS was back. A wrong URL or identity
+    // still ends the bridge at once.
+    var wait_ms: u64 = Config.Retry.publish_backoff_ms;
+    while (true) {
+        publisher.connect() catch |err| {
+            if (natsAwayAtBoot(err)) {
+                log.warn("⏳ NATS unavailable at {s}:{d} ({s}) — waiting {d} ms before trying again", .{ endpoint.host, endpoint.port, @errorName(err), wait_ms });
+                utils.sleep(wait_ms * std.time.ns_per_ms);
+                wait_ms = @min(wait_ms * 2, Config.Retry.publish_max_backoff_ms);
+                continue;
+            }
+            log.err(
+                "🔴 Cannot reach NATS at {s}:{d} ({s}) — check NATS_URL. The bridge needs NATS at startup; it does not run degraded.",
+                .{ endpoint.host, endpoint.port, @errorName(err) },
+            );
+            return err;
+        };
+        return publisher;
+    }
+}
+
+/// A failure that passes once NATS is up (libzb `Transport.transientConnectError`).
+fn natsAwayAtBoot(err: anyerror) bool {
+    const transient = [_][]const u8{
+        "ConnectionFailed",      "ConnectionRefused",  "ConnectionTimedOut", "Timeout",
+        "NoServerAvailable",     "NetworkUnreachable", "HostUnreachable",    "NameServerFailure",
+        "ConnectionResetByPeer", "BrokenPipe",
     };
-    return publisher;
+    for (transient) |name| if (std.mem.eql(u8, @errorName(err), name)) return true;
+    return false;
 }
 
 /// Initialize async batch publisher (does NOT start the thread - caller must call start())
@@ -1757,6 +1784,10 @@ pub fn main(init: std.process.Init) !void {
     var cdc_events: u32 = 0;
     var last_lsn: u64 = 0;
     var last_ack_lsn: u64 = 0; // Track last acknowledged LSN for keepalives
+    // Every position confirmed to PostgreSQL passes this gate: confirmed only once NATS has had time
+    // to fsync it (confirm_gate.zig; nats_power_loss.py).
+    var gate = ConfirmGate.init(runtime_config.confirm_hold_ms);
+    log.info("Confirming positions to PostgreSQL {d} ms after NATS acknowledges them (CONFIRM_HOLD_MS; nats-server sync_interval must be shorter)", .{runtime_config.confirm_hold_ms});
     // Consecutive reconnect attempts that found the slot held by a peer (see below).
     var held_streak: usize = 0;
     // The newest `wal_end` any primary keepalive carried. When the pipeline is fully
@@ -1871,7 +1902,8 @@ pub fn main(init: std.process.Init) !void {
 
         // Flush pending status updates if time threshold reached
         if (now_ms - last_status_update_time >= status_update_interval_ms) {
-            const confirmed_lsn = batch_pub.getLastConfirmedLsn();
+            gate.offer(batch_pub.getLastConfirmedLsn(), now_ms);
+            const confirmed_lsn = gate.release(now_ms);
             if (confirmed_lsn > last_ack_lsn) {
                 // Soft during an outage: the periodic timer keeps firing while the stream is
                 // down, and a `try` here killed the bridge mid-outage with error.NotConnected
@@ -1911,9 +1943,8 @@ pub fn main(init: std.process.Init) !void {
             // and completed the instant the bridge was killed (2026-09-03,
             // pg_restart.py). Drained + no open transaction makes the confirmation
             // safe: logical slots replay whole transactions by COMMIT position.
-            if (tx_slots_count == 0 and batch_pub.isDrained() and latest_wal_end > last_ack_lsn) {
-                last_ack_lsn = latest_wal_end;
-            }
+            if (tx_slots_count == 0 and batch_pub.isDrained()) gate.offer(latest_wal_end, now_ms);
+            last_ack_lsn = @max(last_ack_lsn, gate.release(now_ms));
             // Soft during an outage: the periodic timer keeps firing while the stream is
             // down, and a `try` here killed the bridge mid-outage with error.NotConnected
             // (pg_restart.py, 2026-09-03) — the reconnect loop owns recovery, an unsent
@@ -2037,8 +2068,10 @@ pub fn main(init: std.process.Init) !void {
                     // (reply_requested=false) and waits for the client's confirmation to
                     // reach its send position before it may exit — every second we sit
                     // on it is a second of `pg_ctl stop` hanging.
-                    if (tx_slots_count == 0 and batch_pub.isDrained() and latest_wal_end > last_ack_lsn) {
-                        last_ack_lsn = latest_wal_end;
+                    const ka_ms = utils.getMilliTimestamp();
+                    if (tx_slots_count == 0 and batch_pub.isDrained()) gate.offer(latest_wal_end, ka_ms);
+                    if (gate.release(ka_ms) > last_ack_lsn) {
+                        last_ack_lsn = gate.release(ka_ms);
                         // Soft during an outage: the periodic timer keeps firing while the stream is
                         // down, and a `try` here killed the bridge mid-outage with error.NotConnected
                         // (pg_restart.py, 2026-09-03) — the reconnect loop owns recovery, an unsent
@@ -2066,11 +2099,13 @@ pub fn main(init: std.process.Init) !void {
                         // With nothing queued, nothing in flight and no transaction
                         // open (tx_slots_count == 0), everything between our last
                         // commit and wal_end is WAL we would never publish.
-                        const drained = tx_slots_count == 0 and batch_pub.isDrained();
-                        const reply_lsn = if (drained and wal_msg.wal_end > last_ack_lsn) blk: {
-                            last_ack_lsn = wal_msg.wal_end;
-                            break :blk wal_msg.wal_end;
-                        } else if (last_ack_lsn > 0) last_ack_lsn else wal_msg.wal_end;
+                        //
+                        // Through the gate like every confirmation: drained, wal_end is offered and
+                        // confirmed once held; a fast shutdown waits that long. Nothing confirmed yet
+                        // replies 0 ("nothing"), never wal_end.
+                        if (tx_slots_count == 0 and batch_pub.isDrained()) gate.offer(wal_msg.wal_end, ka_ms);
+                        last_ack_lsn = @max(last_ack_lsn, gate.release(ka_ms));
+                        const reply_lsn = last_ack_lsn;
                         // Soft during an outage: the periodic timer keeps firing while the stream is
                         // down, and a `try` here killed the bridge mid-outage with error.NotConnected
                         // (pg_restart.py, 2026-09-03) — the reconnect loop owns recovery, an unsent
@@ -2438,7 +2473,8 @@ pub fn main(init: std.process.Init) !void {
                 // Send buffered status update if we hit byte threshold
                 if (bytes_since_ack >= status_update_byte_threshold) {
                     // Only read atomic LSN when we're about to ACK
-                    const confirmed_lsn = batch_pub.getLastConfirmedLsn();
+                    gate.offer(batch_pub.getLastConfirmedLsn(), now_ms);
+                    const confirmed_lsn = gate.release(now_ms);
                     if (confirmed_lsn > last_ack_lsn) {
                         // Soft during an outage: the periodic timer keeps firing while the stream is
                         // down, and a `try` here killed the bridge mid-outage with error.NotConnected
@@ -2593,12 +2629,11 @@ pub fn main(init: std.process.Init) !void {
         utils.sleep(100 * std.time.ns_per_ms); // 100ms
     }
 
-    if (batch_pub.isFlushComplete() and !batch_pub.hasFatalError()) {
-        log.info("✅ Flush thread completed - all events published to NATS", .{});
-    }
-
     // Send final ACK to PostgreSQL with last confirmed LSN
-    const final_lsn = batch_pub.getLastConfirmedLsn();
+    // Only what the gate releases: a position NATS acknowledged moments ago may not be on its disk yet,
+    // and the slot replays it at the next start (JetStream's dedup absorbs it).
+    gate.offer(batch_pub.getLastConfirmedLsn(), utils.getMilliTimestamp());
+    const final_lsn = gate.release(utils.getMilliTimestamp());
     if (final_lsn > last_ack_lsn) {
         pg_stream.sendStatusUpdate(final_lsn) catch |err| {
             log.warn("Failed to send final ACK: {}", .{err});
@@ -2982,7 +3017,7 @@ fn reconcileReadingsStreams(
         if (js.getStreamInfo(name)) |info_const| {
             var info = info_const;
             defer info.deinit();
-            _ = try reconcileLimits(js, &info.value, limits, null);
+            _ = try reconcileLimits(js, &info.value, limits, null, false);
         } else |_| {
             const subj = try std.fmt.allocPrint(a, "{s}.{s}.>", .{ topo.subject_readings_prefix, tenant });
             var res = try js.addStream(.{
@@ -3011,13 +3046,18 @@ fn cdcLimits(rc: anytype) Config.StreamLimits {
 /// CDC_MAX_AGE_SECONDS used to be inert on a deployment whose streams already
 /// existed, visible in the env file and absent from the server (§10eg). Returns
 /// whether an update was sent.
-fn reconcileLimits(js: anytype, info: anytype, limits: Config.StreamLimits, subjects: ?[]const []const u8) !bool {
+/// `direct`: a CDC stream, which clients read one message of by direct get (the message at their
+/// position, checked at each reconnect: a stream NATS rewrote after a power loss).
+fn reconcileLimits(js: anytype, info: anytype, limits: Config.StreamLimits, subjects: ?[]const []const u8, direct: bool) !bool {
     var cfg = info.config;
     const want_age: u64 = limits.max_age_seconds * std.time.ns_per_s;
     const age_moved = cfg.max_age != want_age;
     const bytes_moved = cfg.max_bytes != limits.max_bytes;
     const msgs_moved = cfg.max_msgs != limits.max_msgs;
-    if (subjects == null and !age_moved and !bytes_moved and !msgs_moved) return false;
+    const direct_moved = direct and !(cfg.allow_direct orelse false);
+    if (subjects == null and !age_moved and !bytes_moved and !msgs_moved and !direct_moved) return false;
+    if (direct_moved) log.info("🛠️ {s} allow_direct on (clients check the message at their position)", .{cfg.name});
+    if (direct) cfg.allow_direct = true;
     if (subjects) |s| cfg.subjects = s;
     if (age_moved) log.info("🛠️ {s} max_age {d}s → {d}s", .{ cfg.name, cfg.max_age / std.time.ns_per_s, limits.max_age_seconds });
     if (bytes_moved) log.info("🛠️ {s} max_bytes {d} → {d}", .{ cfg.name, cfg.max_bytes, limits.max_bytes });
@@ -3166,7 +3206,7 @@ fn reconcileCdcStreams(
         if (js.getStreamInfo(stream_name)) |info_const| {
             var info = info_const;
             defer info.deinit();
-            if (!try reconcileLimits(js, &info.value, limits, null)) {
+            if (!try reconcileLimits(js, &info.value, limits, null, true)) {
                 log.info("✅ tenant '{s}' → stream {s}", .{ tenant, stream_name });
             }
         } else |_| {
@@ -3180,6 +3220,7 @@ fn reconcileCdcStreams(
                 .max_bytes = limits.max_bytes,
                 .duplicate_window = dupWindowFor(limits.max_age_seconds * std.time.ns_per_s, 0),
                 .compression = .s2,
+                .allow_direct = true,
             });
             res.deinit();
             log.info("🆕 tenant '{s}' → created stream {s} ({s})", .{ tenant, stream_name, subj });
@@ -3204,7 +3245,7 @@ fn reconcileCdcStreams(
         var info = info_const;
         defer info.deinit();
         const subjects_moved = !streamSubjectsEqual(info.value.config.subjects, wanted.items);
-        const moved = try reconcileLimits(js, &info.value, limits, if (subjects_moved) wanted.items else null);
+        const moved = try reconcileLimits(js, &info.value, limits, if (subjects_moved) wanted.items else null, true);
         if (subjects_moved) {
             log.info("🛠️ {s} subjects reconciled to the catalogue ({d} subject(s))", .{ topo.cdc_stream_public, wanted.items.len });
         } else if (!moved) {
@@ -3219,6 +3260,7 @@ fn reconcileCdcStreams(
             .max_bytes = limits.max_bytes,
             .duplicate_window = dupWindowFor(limits.max_age_seconds * std.time.ns_per_s, 0),
             .compression = .s2,
+            .allow_direct = true,
         });
         res.deinit();
         log.info("🆕 created stream {s} with {d} subject(s)", .{ topo.cdc_stream_public, wanted.items.len });

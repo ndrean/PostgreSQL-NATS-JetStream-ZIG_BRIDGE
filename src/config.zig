@@ -21,7 +21,8 @@ pub const Postgres = struct {
     /// its own application-level heartbeat, but the **snapshot and mutation connections
     /// sit idle for long stretches**: if a NAT or a paused VM silently forgets the flow,
     /// the next query *hangs* for hours instead of failing. libpq accepts these in the
-    /// conninfo, so a dead peer is detected in ~60s (30 + 3×10) rather than ~2h.
+    /// conninfo, so a dead peer is detected in ~60s (30 + 3×10) rather than ~2h. The init SQL sets
+    /// the same on the two roles, for PostgreSQL's side of a bridge machine that died.
     pub const tcp_keepalives_idle_s = 30;
     pub const tcp_keepalives_interval_s = 10;
     pub const tcp_keepalives_count = 3;
@@ -168,6 +169,12 @@ pub const Nats = struct {
 
     /// Maximum reconnection attempts (-1 = infinite)
     pub const max_reconnect_attempts = -1;
+
+    /// `CONFIRM_HOLD_MS`: how old a NATS-acknowledged position must be before the bridge confirms it to
+    /// PostgreSQL (confirm_gate.zig). Above the nats-server's `sync_interval` (5 s in the generated conf),
+    /// so a confirmed position is on NATS's disk and a power loss there is replayed from the slot.
+    pub const default_confirm_hold_ms: u64 = 6000;
+    pub const max_confirm_hold_ms: u64 = 600_000;
 
     /// Wait time between reconnection attempts (milliseconds).
     /// Was 1000 here while nats_publisher used a hardcoded 2000; 2000 is the value
@@ -796,6 +803,7 @@ pub const RuntimeConfig = struct {
     slot_name: []const u8,
     publication_name: []const u8,
     generation_cadence_seconds: u64 = Generations.default_cadence_seconds,
+    confirm_hold_ms: u64 = Nats.default_confirm_hold_ms,
     generation_chain_depth: u32 = Generations.default_chain_depth,
     generation_workers: u32 = Generations.default_workers,
     /// §10ge: GENERATION_DEFER_FULLS (default on) — defer the depth rotation's full

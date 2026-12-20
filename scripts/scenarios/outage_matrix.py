@@ -17,6 +17,13 @@ and that everything converges when it is back.
   D  hub NATS down    CDC and mutation transport stop; the client keeps reading and writing its replica
                       locally (the write waits in the outbox); the bridge survives. Back: both reconnect,
                       the changes arrive, the write lands, replica == PostgreSQL.
+  E  PostgreSQL down  the whole cluster stopped (connections refused): the bridge and the gateway stay up and
+                      retry; the client keeps its write in the outbox. Back: the bridge resumes from its slot,
+                      the write is executed, replica == PostgreSQL. No process restarted.
+  F  rolling restart  bridge, admission, NATS, PostgreSQL restarted one after the other (an upgrade), a
+                      PostgreSQL change and a client write before each: nothing is lost, replica == PostgreSQL.
+
+How the bridge itself waits for NATS, stops after a full ring, and drains on SIGTERM: bridge_nats.py.
 
 What this does NOT show: how long a component may stay down. Queue retention and storage limits are
 finite (CDC max age and bytes, the admission queue's per-principal and stream caps, the object store);
@@ -25,6 +32,7 @@ cached seeds during a hub outage: leaf_fence, hub_fallback.
 
 Usage:  python scripts/scenarios/outage_matrix.py
 Needs PostgreSQL superuser at 127.0.0.1:5432, nats-server, zig-out/bin/bridge and bridge_sweeper, libzb.
+E and F stop the whole PostgreSQL with `ZB_PG_CTL` (`pg_ctl`, or a wrapper for a container), as pg_restart.py.
 """
 import asyncio, ctypes, json, os, pathlib, subprocess, sys, tempfile, time
 
@@ -86,6 +94,24 @@ class LibClient:
 
     def close(self):
         self.lib.zb_client_close(self.h)
+
+
+def pg_ctl(*args):
+    """The cluster's pg_ctl (or ZB_PG_CTL's wrapper), as pg_restart.py drives it."""
+    r = subprocess.run([zb.PG_CTL, "-D", zb.PG_DATA, *args, "-t", "90"], capture_output=True, text=True, timeout=120)
+    if r.returncode != 0: raise RuntimeError(f"pg_ctl {args[0]}: {r.stderr.strip()[:300]}")
+
+
+def pg_stop():
+    pg_ctl("stop", "-m", "fast")
+
+
+def pg_start():
+    pg_ctl("start", "-o", zb.pg_opts(), "-l", zb.PG_LOG)
+    end = time.monotonic() + 60
+    while subprocess.run(["pg_isready", "-h", "127.0.0.1", "-p", "5432"], capture_output=True).returncode != 0:
+        if time.monotonic() > end: raise RuntimeError("PostgreSQL did not come back")
+        time.sleep(0.3)
 
 
 def pg_live(stack, prefix):
@@ -224,12 +250,59 @@ async def run(tmp):
         stack.wait_log("nats", "Server is ready")
         await converged(stack, client, "outage-d", "D: hub NATS back", timeout=150)
         check("D: the bridge reconnected by itself, no restart", all(p.poll() is None for k, p in stack.procs.items() if k.startswith("bridge")))
+
+        # ── E. PostgreSQL ───────────────────────────────────────────────────────────────
+        print("── E. PostgreSQL is down", flush=True)
+        bridges = {k for k in stack.procs if k.startswith("bridge")}
+        pg_stop()
+        try:
+            client.mutate("INSERT", {"id": "e-mut"}, {"id": "e-mut", "tenant_id": TENANT, "note": "outage-e mut"})
+            await stays_false(lambda: False, 12, client)
+            check("E: the bridge and the gateway stay up while PostgreSQL refuses connections",
+                  all(stack.procs[k].poll() is None for k in bridges) and gateway.poll() is None)
+            check("E: the client reads its replica and keeps its write in the outbox",
+                  (client.q(f"SELECT count(*) FROM {T}") or [[0]])[0][0] >= 3 and client.outbox() >= 1)
+        finally:
+            pg_start()
+        pg_insert(stack, "e-cdc", "outage-e cdc")
+        await converged(stack, client, "outage-e", "E: PostgreSQL back", timeout=150)
+        check("E: the same bridge and gateway, no restart",
+              {k for k in stack.procs if k.startswith("bridge")} == bridges and all(stack.procs[k].poll() is None for k in bridges) and gateway.poll() is None)
+
+        # ── F. a rolling restart ────────────────────────────────────────────────────────
+        print("── F. rolling restart: bridge, admission, NATS, PostgreSQL in turn", flush=True)
+        bridge = sorted(bridges)[-1]
+
+        def restart_bridge():
+            nonlocal bridge
+            stack.bridge_down(bridge); bridge = stack.bridge_up()
+
+        def restart_nats():
+            p = stack.procs.pop("nats"); p.terminate(); p.wait(timeout=20)
+            stack.spawn("nats", ["nats-server", "-c", str(tmp / f"{stack.name}.conf")], dict(os.environ))
+            stack.wait_log("nats", "Server is ready")
+
+        def restart_pg():
+            pg_stop(); pg_start()
+
+        steps = (("bridge", restart_bridge), ("admission", lambda: (stop_gateway(), start_gateway())),
+                 ("NATS", restart_nats), ("PostgreSQL", restart_pg))
+        for i, (what, restart) in enumerate(steps):
+            pg_insert(stack, f"f-cdc-{i}", f"outage-f cdc {what}")
+            client.mutate("INSERT", {"id": f"f-mut-{i}"}, {"id": f"f-mut-{i}", "tenant_id": TENANT, "note": f"outage-f mut {what}"})
+            client.poll(); restart()
+            await stays_false(lambda: False, 3, client)
+        await converged(stack, client, "outage-f", "F: after the rolling restart", timeout=150)
+        check("F: every change and every write of the rolling restart arrived",
+              pg_live(stack, "outage-f") == 2 * len(steps) and client.live("outage-f") == 2 * len(steps))
     finally:
         for s in sweepers: s.stop()
         if client:
             try: client.close()
             except Exception: pass
         stop_gateway()
+        if subprocess.run(["pg_isready", "-h", "127.0.0.1", "-p", "5432"], capture_output=True).returncode != 0:
+            pg_start()   # a dead PostgreSQL after a failed check would take every other stack with it
         stack.stop()
 
 

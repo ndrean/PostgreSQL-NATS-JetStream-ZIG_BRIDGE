@@ -81,6 +81,9 @@ pub const Publisher = struct {
     reconnect_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     reconnect_mutex: std.Io.Mutex = .{ .state = std.atomic.Value(std.Io.Mutex.State).init(.unlocked) },
     metrics: ?*Metrics = null, // Optional metrics tracking
+    /// The bridge's stop flag. Reconnect gives up once it is set: an endless reconnect held
+    /// the flush thread, and `main` hung in its join after a SIGTERM with NATS down.
+    stop: ?*const std.atomic.Value(bool) = null,
     io: std.Io = undefined,
 
     pub fn init(
@@ -193,6 +196,10 @@ pub const Publisher = struct {
         log.warn("🔴 NATS connection lost - attempting reconnection...", .{});
 
         while (attempt < max_attempts) : (attempt += 1) {
+            if (self.stop) |s| if (s.load(.seq_cst)) {
+                log.warn("NATS still unavailable and the bridge is stopping — the replication slot replays what was not acknowledged", .{});
+                return false;
+            };
             // Calculate backoff with exponential increase, capped at max_backoff_ms
             const base_wait: i64 = self.config.reconnect_wait_ms;
             const backoff_multiplier: i64 = @as(i64, 1) << @intCast(@min(attempt, 5)); // Cap at 2^5 = 32x

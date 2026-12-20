@@ -982,9 +982,11 @@ client can tell "empty" from "not built yet".
   "cutoff_seq": 9812774,
   "cdc_stream": "CDC_acme",
   "cdc_stream_created": "2026-09-17T05:12:40.118Z",
+  "cutoff_id": "<the Nats-Msg-Id at cutoff_seq>",
   "shared_cutoff_seq": 4410387,
   "shared_cdc_stream": "CDC_PUBLIC",
   "shared_cdc_stream_created": "2026-09-17T05:12:39.902Z",
+  "shared_cutoff_id": "<the Nats-Msg-Id at shared_cutoff_seq>",
   "gc_watermark": "2026-09-17 06:31:02.114+00",
   "deletes": "tombstoned",
   "cutoff_version": "2026-09-17 07:44:51.201+00",
@@ -1020,6 +1022,7 @@ client can tell "empty" from "not built yet".
 | `cutoff_seq` + `cdc_stream` | the splice point: that stream's `last_seq`, captured *before* the build's REPEATABLE READ transaction begins |
 | `cdc_stream_created` | the `created` timestamp of the stream incarnation `cutoff_seq` was read on. A client gates CDC events on `cutoff_seq` only while it reads that incarnation: a stream deleted and recreated restarts its numbering, and a manifest cut before that must seed but gate nothing until a newer generation |
 | `shared_cutoff_seq` + `shared_cdc_stream` + `shared_cdc_stream_created` | a tenant table's second splice point. Its open-tenant rows ride `CDC_PUBLIC`, not `CDC_<tenant>`, and the chain carries them too: this is `CDC_PUBLIC`'s `last_seq`, read with `cutoff_seq`. Absent on public tables and on the open tenant's own chains |
+| `cutoff_id`, `shared_cutoff_id` | the `Nats-Msg-Id` of the message at each cut. Another message there, or none, means NATS lost acknowledged writes and reused their numbers. A client compares before it seeds (it refuses the chain and waits for the next) and, having seeded, at its next connect (it resets its position). The bridge compares at each generation tick and replaces the chain with a full. Absent when the cut names no message |
 
 Everything at or below `cutoff_seq` on that stream is in the chain; everything above it is
 not. The direction is overlap-never-gap: a transaction still in flight when the chain was

@@ -52,6 +52,17 @@
   when: nats_conf is not search('default_max_consumers')
   notify: Restart nats
 
+# A conf from before the bridge wrote it keeps nats-server's 2 minutes between flushes: a
+# power loss then loses more than the bridge's CONFIRM_HOLD_MS (6 s) can have replayed.
+- name: Flush to disk every 5 s
+  ansible.builtin.replace:
+    path: /etc/zebridge/nats-server.conf
+    regexp: '^(  store_dir: .*)$'
+    replace: "\\1\n  sync_interval: \"5s\""
+    validate: nats-server -t -c %s
+  when: nats_conf is not search('(?m)^ *sync_interval:')
+  notify: Restart nats
+
 # Monitoring (/varz, /jsz) for the exporter on this host only: it lists connections and
 # subjects.
 - name: Monitoring on loopback

@@ -24,6 +24,7 @@ The reference for running ZeBridge: the CLI, the doctor (`--diagnose`), what nee
   - [Two things checked at startup, before a byte is allocated](#two-things-checked-at-startup-before-a-byte-is-allocated)
   - [What happens when a row does not fit](#what-happens-when-a-row-does-not-fit)
 - [NATS streams and buckets](#nats-streams-and-buckets)
+- [A power loss on the NATS machine](#a-power-loss-on-the-nats-machine)
 - [Sweeper](#sweeper)
 - [Slots](#slots)
 - [Architecture \& Internals](#architecture--internals)
@@ -438,7 +439,9 @@ Two inequalities hold them together, both checked by `bridge --diagnose` and at 
 - `2 × GENERATION_CHECKPOINT_SECONDS < GC_THRESHOLD_MS / 1000` (with checkpoints off: `GENERATION_CHAIN_DEPTH × GENERATION_CADENCE_SECONDS`), or a tombstone is reaped inside the window the chain still ships;
 - `CDC_MAX_AGE_SECONDS ≥ 2 × GENERATION_CADENCE_SECONDS`, plus a build and a seed of the largest table, or a returning client finds a chain the stream no longer overlaps. Changing the cadence moves the age with it unless you set the age yourself.
 
-One more rule, for the write path: the writer role's `CONNECTION LIMIT` must hold one connection per ingress lane, one for the sweeper and 32 for enrollments and renewals: `ZB_INGRESS_LANES + 33`. The init template sets 45, enough for 8 lanes. The 32 are a ceiling for a burst: they open on demand and close after a minute unused. With the reader role's 10, the bridge may hold 55 connections, so set PostgreSQL's `max_connections` to 200; at the default 100 the bridge still runs, and says at boot that it may take more than half. On a small managed database, lower the writer's limit instead: the bridge reads it at every boot, prints what it needs on its 🔌 line, and serves fewer enrollments at once when the limit is short. A database set up by an earlier release keeps its limit of 20 until you re-apply `--init-sql`.
+One more rule, for the write path: the writer role's `CONNECTION LIMIT` must hold one connection per ingress lane, one for the sweeper and 32 for enrollments and renewals: `ZB_INGRESS_LANES + 33`. The init template sets 45, enough for 8 lanes. The 32 are a ceiling for a burst: they open on demand and close after a minute unused. With the reader role's 10, the bridge may hold 55 connections, so set PostgreSQL's `max_connections` to 200; at the default 100 the bridge still runs, and says at boot that it may take more than half. On a small managed database, lower the writer's limit instead: the bridge reads it at every boot, prints what it needs on its 🔌 line, and serves fewer enrollments at once when the limit is short. A database set up by an earlier release keeps its limit of 20 until you re-apply `--init-sql`. Re-applying it also puts the limit back to 45: lower it again on a small database.
+
+When the bridge's machine loses power, nothing closes its connections: PostgreSQL keeps them, counted against the limit, until its TCP keepalives give up (39 minutes with Supabase's settings, over two hours on a default Linux). A few crashes in that time and the bridge is refused: `too many connections for role`. The init SQL therefore sets `tcp_keepalives_idle`, `_interval` and `_count` on both roles (30 s, 10 s, 3): a peer that does not answer is dropped after about 60 s. A live, idle connection answers and stays open.
 
 The manifests live in the `generations` KV bucket, keyed `{tenant}.{table}`; the objects in per-tenant `gen-{tenant}` object stores. Why the rules are what they are: [Catching up: the chain and the stream](#catching-up-the-chain-and-the-stream).
 
@@ -491,7 +494,7 @@ The bridge pre-allocates the ring at startup, in **three parts**:
 ```txt
 ring = ( 2^BASE_BUF  +  sizeof(CDCEvent)  +  MAX_COLUMNS × sizeof(ColumnView) )  ×  RING_BUFFER_COUNT
          ^ data:          ^ metadata:          ^ columns:                          ^ number of events
-           max bytes        fixed, 392 B         8 B × MAX_COLUMNS — resolved        buffered ahead
+           max bytes        fixed, 488 B         8 B × MAX_COLUMNS — resolved        buffered ahead
            for ONE row      per event            at boot, not a compile constant     of NATS
 ```
 
@@ -552,6 +555,27 @@ info(bridge): Event ring: 1048 MB of a 16384 MB limit (6%) — 1024 MB data + 20
 That is the authoritative number for your deployment; the formula above is for back-of-envelope estimates before you have a running instance to read it from.
 As a rule of thumb: with `MAX_COLUMNS` at its auto-detected default for a normal table (well under 64), the data slab (`2^BASE_BUF × RING_BUFFER_COUNT`) still dominates.
 
+### A large ring for a fleet hub
+
+What the ring decides is **how long the bridge stays up while NATS is away**: it reads WAL into the ring until the ring is full, then waits, and stops (exit 1) once no slot has been freed for 30 s; its supervisor's restart then waits for NATS and the slot replays (`scripts/scenarios/bridge_nats.py`). A stop loses nothing, so a large ring buys a quicker recovery (the same process resumes within milliseconds) and no restart, not safety.
+
+What it does **not** decide:
+
+- **WAL retention.** PostgreSQL keeps the WAL behind the slot until NATS has acknowledged it, whatever the ring's size. The outage a hub survives without every client re-seeding is bounded by `max_slot_wal_keep_size` (see [Replication Slot Management](#replication-slot-management)): size it with the ring.
+- **Large transactions.** A transaction larger than the ring is released to the publisher before its commit; a 2,000,000-row transaction passes through the default ring. A larger ring only lets a bulk `UPDATE` or a cascade be read in one go instead of in steps.
+
+Sized for 4,000 trucks sending 5 messages a minute each (about 333 events/s, one event per message) on a 64–96 GB machine, `BASE_BUF=12`, `MAX_COLUMNS=32`:
+
+| `RING_BUFFER_COUNT` | NATS outage before the ring is full | ring |
+| --- | --- | --- |
+| 32,768 (default) | about 98 s | about 150 MB |
+| 262,144 | about 13 min | about 1.2 GB |
+| 1,048,576 (the maximum; a larger value is clamped) | about 52 min | about 4.9 GB |
+
+Measured on a 16 GB Mac (2026-12-18), maximum ring, `BASE_BUF=12`: startup unchanged (0.2 s); 518 MB resident after startup (the metadata is written at startup, the data slab is not); NATS stopped and 1,100,000 rows inserted, the ring full after 14.6 s with 3.1 GB resident; NATS back, drained in 4.1 s by the same process; SIGTERM then exited 0 in 1.1 s.
+
+Plan for the whole figure from the startup line: the data slab becomes resident as the ring is used and stays so. The slab is not locked in memory (`mlock` is not available through the Zig standard library this build uses), so a machine that swaps can page it out; a fleet hub should run without swap. The startup check refuses a ring larger than half the memory limit (the cgroup's in a container), so a 64 GB machine takes up to about 32 GB of ring: at the maximum length, `BASE_BUF=14` (16 KB rows, about 17 GB) still fits; `BASE_BUF=15` does not.
+
 ### Two things checked at startup, before a byte is allocated
 
 Both failures are silent and late if left to runtime, so the bridge refuses to start:
@@ -562,8 +586,8 @@ Both failures are silent and late if left to runtime, so the bridge refuses to s
 | **`BASE_BUF` vs `max_payload`** | `2^BASE_BUF + envelope` exceeds what the NATS server advertises | a row that size packs successfully and is then **rejected at publish time**, with nothing in the data path saying why. That is not a tuning choice, it is a configuration that cannot work |
 
 ```txt
-🔴 The ring would be 15240 MB — 2048 MB of data (BASE_BUF=11 → 2 KB × RING_BUFFER_COUNT=
-   1048576) plus 392 MB of per-event metadata (392 B each) plus 12800 MB of column
+🔴 The ring would be 15336 MB — 2048 MB of data (BASE_BUF=11 → 2 KB × RING_BUFFER_COUNT=
+   1048576) plus 488 MB of per-event metadata (488 B each) plus 12800 MB of column
    descriptors (MAX_COLUMNS=1600 × 8 B × RING_BUFFER_COUNT) — against a 16384 MB memory
    limit. … Halve RING_BUFFER_COUNT for each step you raise BASE_BUF.
 
@@ -645,6 +669,40 @@ The CDC stream family is owned by the bridge: at boot it creates any missing `CD
 **Storage reserved per tenant.** JetStream reserves each stream's byte cap up front, whatever it holds: per tenant `CDC_MAX_BYTES` (128 MiB) plus `READINGS_MAX_BYTES` (64 MiB; every tenant has a readings stream, used or not), plus 2 GiB for MUTATIONS and VERDICTS. 50 tenants reserve about 11 GiB, 800 about 152 GiB. Without `max_file_store`, nats-server allows 75% of the disk space free when it starts, so the same conf can start one day and not the next. Set `max_file_store` in the `jetstream` block to what the disk can really hold; if the tenants do not fit, lower the two caps. When the total does not fit, the bridge refuses to start with `StorageResourcesExceeded`.
 
 Consumers use these streams to interact with NATS; the exact names are declared in `grammar.json`.
+
+[⬆️](#table-of-contents)
+
+---
+
+## A power loss on the NATS machine
+
+nats-server acknowledges a publish before it reaches the disk, and flushes every `sync_interval` (2 minutes by default). A process crash loses nothing: the operating system still holds the data. A power loss or a kernel crash loses what NATS acknowledged since its last flush. PostgreSQL, on another machine, keeps everything; what matters is where the slot stands.
+
+Two settings make NATS's loss one that the slot replays:
+
+- **`sync_interval: "5s"`** in nats-server's `jetstream {}` block. `--init-nats` writes it for a new stack; `--update` does not touch that block, so add the line by hand on an older one (the Ansible role does).
+- **`CONFIRM_HOLD_MS`** (bridge, default 6000): the bridge confirms a WAL position to PostgreSQL only once NATS acknowledged it that long ago. Keep it above `sync_interval`. With it, the slot never passes what NATS has on disk: after a power loss the bridge replays the lost changes from the slot. Set to 0, the bridge confirms on the acknowledgement, and a power loss can lose changes for good.
+
+What the flush costs nats-server (measured 2026-12-18, `nats bench js pub`, one client, 300-byte messages, file store, nats-server 2.15.4, Apple M2 Pro SSD; three rounds in alternating order for async):
+
+| `sync_interval` | async publish | sync publish (one at a time) | worst latency |
+| --- | --- | --- | --- |
+| default (2 min) | 218,400–218,700 msg/s | 17,150 msg/s | 4–6 ms |
+| `"5s"` | 214,300–217,200 msg/s | 17,230 msg/s | 21–36 ms (async), 4 ms (sync) |
+| `always` | 345 msg/s | 319 msg/s | 1.5 s (async), 18 ms (sync) |
+
+Every 5 s costs 1–2 % of the async rate and one pause of a few tens of milliseconds while the flush runs; the 99th percentile does not move. `always` is not an option for the bridge: 4,000 trucks at 5 messages a minute already need 333 msg/s. Measured on macOS; on Linux a flush is `fsync`, so redo the measure on the target disk before relying on these figures.
+
+The hold costs WAL, not speed: PostgreSQL keeps about `CONFIRM_HOLD_MS` more of it, and a bridge stopped with SIGTERM confirms only the positions already held that long, so its next start replays the last few seconds, as any restart replays what the slot had not confirmed.
+
+Replay restores the data, not the sequence numbers. The stream grows again from its last flushed message, so new messages take the numbers of the lost ones. A number alone therefore proves nothing: every one a client relies on goes with the `Nats-Msg-Id` of the message it named, checked by direct get.
+
+- **The client's position**, at each reconnect and each time it opens a consumer: behind a leaf the connection survives the hub's power loss and only the consumers vanish. The id is that of the message it applied there, of the message at the stream's end when an idle client moved there, or of the message at its chain's cut when it has just seeded. If NATS holds another message, the client logs `stream rewritten (the message at position N is not the one applied) — position reset` and catches up from its chain.
+- **A chain's cut**, before seeding from it. A manifest can survive when the end of the CDC stream does not (each stream flushes on its own timer, and a leaf keeps what its hub lost). The client refuses that chain (`where NATS now holds another message — waiting for the producer's next generation`), and the bridge, which makes the same comparison at each generation tick, replaces it with a full. A new client can wait up to one `GENERATION_CADENCE_SECONDS`.
+
+The check needs two things. Chains built by an older bridge carry no id ([PROTOCOL](PROTOCOL.md), `cutoff_id`) and are not checked until they are rebuilt. A hub set up before it needs the client grant `DIRECT.GET.CDC_*`: `bridge --init-nats --update` adds it with the same keys, so enrolled devices keep working. **Do it before upgrading the clients**. Without it the check is off, the client logs `the message at N cannot be read`, and each connect waits 5 s for the refused read (measured).
+
+`scripts/scenarios/nats_power_loss.py` plays it, in libzb and zb-client-ts: NATS's store goes back to an earlier copy while the bridge and NATS are down, and the stream grows back past the clients' positions. Every client matches PostgreSQL: online, offline, fresh, just seeded, following only a table the lost window did not touch, seeding from a manifest that survived, and connected to a leaf that stayed up. Without the checks, the online clients miss 29 of the 40 rows written after the loss, and the last four kinds 18 of 40. The leaf's manifests follow the hub again by themselves. Its object cache does too, but can stay without a full written just after the loss, under sequence numbers the cache had already passed: a client that seeds through the leaf then goes to the hub, until the next full.
 
 [⬆️](#table-of-contents)
 

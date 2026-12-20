@@ -50,6 +50,13 @@ BEGIN
     -- slot, not a regular backend. 10 leaves boot-burst headroom while making it
     -- impossible for a bridge bug to eat the cluster's default 100.
     ALTER ROLE ${POSTGRES_READER_USER} CONNECTION LIMIT 10;
+    -- A machine that dies closes nothing: PostgreSQL keeps its sessions, counted against the limit
+    -- above, until its keepalives give up (hours by the OS default). Dropped here after 60 s without
+    -- an answer, as the bridge does from its side (config.zig tcp_keepalives_*). Not an idle timeout:
+    -- a live peer answers the probes.
+    ALTER ROLE ${POSTGRES_READER_USER} SET tcp_keepalives_idle = 30;
+    ALTER ROLE ${POSTGRES_READER_USER} SET tcp_keepalives_interval = 10;
+    ALTER ROLE ${POSTGRES_READER_USER} SET tcp_keepalives_count = 3;
     IF true THEN
     END IF;
 END;

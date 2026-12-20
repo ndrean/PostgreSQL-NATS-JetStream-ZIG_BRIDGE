@@ -1,6 +1,6 @@
 """The backpressure cascade, watched end to end: NATS gone under a steady feed, the
-ring fills, the bridge HALTS (never stops), WAL piles behind the slot — then NATS
-returns and the whole column drains (NOTES §10cd).
+ring fills, the bridge HALTS, WAL piles behind the slot — then NATS returns and the
+whole column drains (NOTES §10cd).
 
     scripts/scenarios/run.py owns -k cascade      (owns bridge + broker; PostgreSQL stays UP)
 
@@ -8,7 +8,9 @@ The pressure chain, made observable: with the broker gone the publisher parks, t
 ring fills (`bridge_queue_usage_percent` climbs), backpressure halts WAL consumption,
 and PostgreSQL retains the unconfirmed WAL for the slot
 (`bridge_wal_confirmed_lag_bytes` climbs). Nothing FATALs, nothing restarts — the
-bridge is a dam, not a fuse. When the broker returns the same process drains: queue to
+bridge is a dam, for 30 s of a FULL ring: then it stops (exit 1) and its supervisor's
+restart waits for NATS (bridge_nats.py F). Here the ring fills late in the 70 s outage, so
+it stays a dam. When the broker returns the same process drains: queue to
 zero, confirmed lag collapses, every committed row reaches the client, and the slot
 never left `reserved` — the outage stayed comfortably inside a BOUNDED
 `max_slot_wal_keep_size` (crossing it is `slot_loss.py`'s test, not this one).
@@ -178,7 +180,7 @@ async def run(marker: str, n: Nats) -> int:
                 zb.bad("the bridge DIED under backpressure — it must halt, not stop"); return failed + 1
             if peak_q >= 20:
                 zb.ok(f"the ring filled visibly (queue peaked at {peak_q}%) — the bridge HALTS "
-                      "on backpressure, it does not stop")
+                      "on backpressure, it did not stop")
             else:
                 zb.bad(f"queue usage never climbed (peak {peak_q}%) — was the ring too big for the feed?")
                 failed += 1
