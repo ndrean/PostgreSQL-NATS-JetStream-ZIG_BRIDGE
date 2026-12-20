@@ -19,6 +19,7 @@ More stacks play the positions and cuts that no applied message vouches for: `ru
 position is a chain's cut), `run_other_table` (an idle client moved to the stream's end over a table it
 does not follow) and `run_stale_manifest` (the manifest survived, the messages up to its cut did not).
 `run_lost_object`: the manifest survived, the object it names did not.
+`run_quiet`: no loss at all, a stream whose messages expired: nothing may be taken for a rewrite.
 `run_leaf`: the clients are connected to a seeding leaf that stays up, so no reconnect tells them.
 A part's name as the argument plays it alone.
 
@@ -361,6 +362,46 @@ async def run_lost_object(tmp, bridge_dies=True):
 async def run_lost_object_bridge_up(tmp): await run_lost_object(tmp, bridge_dies=False)
 
 
+async def run_quiet(tmp):
+    """No power loss: the stream is quiet for longer than its window, so the message at every client's
+    position has expired. A client that comes back, and one whose consumer vanished under it, must open
+    their tail there, not take the empty place for a rewrite and wait for the next chain."""
+    s = Stack(tmp, "pq", 120, {"CDC_MAX_AGE_SECONDS": "15"}, int(os.environ.get("ZB_TEST_PG_PORT", "5432")))
+    try:
+        s.start({"dev-a": "t_a"})
+        s.create_table({"t_a": 20}, "a")
+        s.bridge_up()
+        js = await Js().open(s)
+        check("the tenant mapping is published", await js.tenants_ready(s.creds))
+        await until(lambda: False, 2)
+        back = [("libzb-back", Client(s, "libzb-back", "dev-a", "t_a")), ("ts-back", TsClient(s, "ts-back", "dev-a", "t_a"))]
+        online = [("libzb-online", Client(s, "libzb-online", "dev-a", "t_a")), ("ts-online", TsClient(s, "ts-online", "dev-a", "t_a"))]
+        first = want_of(s, T)
+        for name, c in back + online:
+            c.start()
+            check(f"{name}: seeded ({await until(lambda: c.rows() == first, 60)} s)", c.rows() == first)
+        s.sql(f"INSERT INTO {T} (id, tenant_id, note) VALUES ('live', 't_a', 'live')")
+        live = want_of(s, T)
+        for name, c in back + online: check(f"{name}: applied a live row", await until(lambda: c.rows() == live, 10) is not None)
+        for _, c in back: c.stop()
+        t0 = time.monotonic()
+        while (st := await js.stream("CDC_t_a")).get("messages") != 0 and time.monotonic() - t0 < 60: await asyncio.sleep(0.5)
+        check(f"every message expired (first {st.get('first')}, last {st.get('last')})", st.get("messages") == 0)
+        for ci in await js.js._jsm.consumers_info("CDC_t_a"): await js.js._jsm.delete_consumer("CDC_t_a", ci.name)
+        for _, c in back: c.start()
+        await asyncio.sleep(8)   # the clients notice, and open their tails
+        s.sql(f"INSERT INTO {T} (id, tenant_id, note) VALUES ('after', 't_a', 'after')")
+        final = want_of(s, T)
+        for name, c in back + online:
+            secs = await until(lambda: c.rows() == final, 15)
+            check(f"{name}: a row written after the quiet time arrives live ({secs} s)", secs is not None)
+            n = c.text().count("rewritten")
+            check(f"{name}: the expired message is not taken for a rewrite ({n} time(s))", n == 0)
+        await js.close()
+    finally:
+        s.stop()
+
+
 async def run_leaf(tmp):
     """The hub loses its last writes; a seeding leaf, up throughout, keeps its copies of them: the
     manifest, cut in the lost window, and the objects. The clients connect to the leaf."""
@@ -429,7 +470,7 @@ async def run_leaf(tmp):
 
 
 if __name__ == "__main__":
-    for part in (run, run_just_seeded, run_other_table, run_stale_manifest, run_lost_object, run_lost_object_bridge_up, run_leaf):
+    for part in (run, run_just_seeded, run_other_table, run_stale_manifest, run_lost_object, run_lost_object_bridge_up, run_quiet, run_leaf):
         if len(sys.argv) > 1 and sys.argv[1] != part.__name__: continue
         with tempfile.TemporaryDirectory(prefix="zb-pl-") as d:
             try: asyncio.run(part(pathlib.Path(d)))
