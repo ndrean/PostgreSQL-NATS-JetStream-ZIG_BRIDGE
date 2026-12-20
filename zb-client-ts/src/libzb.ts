@@ -6175,7 +6175,8 @@ export class ZeBridge {
   }
 
   /// Is the message at the position still the one this client applied, or was seeded at? Null when it
-  /// cannot tell: the check is then skipped, never failed.
+  /// cannot tell: the check is then skipped, never failed. No message there, below the stream's oldest:
+  /// it expired (a quiet stream empties), which says nothing of a rewrite; the gap rule judges the rest.
   private async sameMessageAt(jsm: any, stream: string, seq: number): Promise<boolean | null> {
     let want: string | undefined;
     try {
@@ -6188,6 +6189,10 @@ export class ZeBridge {
     } catch { return null; }
     if (!want) return null;
     const got = await this.messageIdAt(jsm, stream, seq);
+    if (got === '') {
+      const first = await jsm.streams.info(stream).then((i: any) => i.state.first_seq, () => null);
+      if (first === null || seq < first) return null;
+    }
     return got === null ? null : got === want;
   }
 

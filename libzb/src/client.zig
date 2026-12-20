@@ -2162,10 +2162,18 @@ pub const SyncClient = struct {
     }
 
     /// Is the message at the position still the one this client applied, or was seeded at? Null when it
-    /// cannot tell: the check is then skipped, never failed.
+    /// cannot tell: the check is then skipped, never failed. No message there, below the stream's oldest:
+    /// it expired (a quiet stream empties), which says nothing of a rewrite; the gap rule judges the rest.
     fn sameMessageAt(self: *SyncClient, a: std.mem.Allocator, stream: []const u8, seq: u64) ?bool {
         const want = (self.storedId(a, stream, seq) catch return null) orelse return null;
-        return std.mem.eql(u8, self.messageIdAt(a, stream, seq) orelse return null, want);
+        const got = self.messageIdAt(a, stream, seq) orelse return null;
+        if (got.len == 0) {
+            // Asked now, not `streamFacts`: the message may have expired since this pass read them.
+            var info = self.t.js.getStreamInfo(stream) catch return null;
+            defer info.deinit();
+            if (seq < info.value.state.first_seq) return null;
+        }
+        return std.mem.eql(u8, got, want);
     }
 
     /// Does the stream hold another message, or none, where a chain was cut? Such a chain must not be
