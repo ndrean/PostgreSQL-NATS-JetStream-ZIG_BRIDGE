@@ -1,3 +1,8 @@
+## 0.3.4
+
+- Replicas stay right after a power loss on the NATS machine: libzb checks that each saved position still names the message it applied, and catches up from a snapshot when it does not. Upgrade the hub first (`bridge --init-nats --update` adds the permission this check reads with).
+- After a lost connection, a device re-opens its consumers at a random moment within 10 s, so that a fleet does not come back all at once.
+
 ## 0.3.3
 
 - No change in the package: its version follows ZeBridge's releases. This README documents write order: `mutateWith(…, after: …)`, `independent: true`, and the `msgId` that `mutate` returns.
