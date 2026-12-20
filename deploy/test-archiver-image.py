@@ -45,7 +45,7 @@ async def main(image):
                    'if ldd /usr/local/bin/bridge_archiver /usr/local/lib/libduckdb.so | grep "not found"; then exit 1; fi')
             print("PASS native image: non-root, no Python, dependencies present", flush=True)
             docker("run", "-d", "--name", names[0], "--network", network, "--network-alias", "nats",
-                   "-p", "127.0.0.1::4222", "nats:2.15.0-alpine", "-js")
+                   "-p", "127.0.0.1::4222", "nats:2.15.4-alpine", "-js")
             docker("run", "-d", "--name", names[1], "--network", network, "--network-alias", "s3",
                    "-p", "127.0.0.1::8333", "-v", f"{keys}:/etc/s3.json:ro",
                    "chrislusf/seaweedfs:latest", "server", "-s3", "-s3.config=/etc/s3.json", "-dir=/data")

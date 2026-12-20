@@ -26,7 +26,7 @@ services:
     restart: unless-stopped
 
   nats:
-    image: zebridge-leaf-nats:2.15.0-security
+    image: zebridge-leaf-nats:2.15.4-security
     build: .
     stop_grace_period: 20s
     init: true

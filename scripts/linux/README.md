@@ -116,7 +116,7 @@ These are not bugs of the stack. Each is fixed by the install line or the build 
 | `shared_gap` | the `zstd` command | install checklist |
 | `standby` | `ZB_PGBIN` exported (it finds `pg_ctl` and `pg_basebackup` there; Ubuntu keeps them off `PATH`), and a user other than root | step 3 |
 | `archive`, `readings_roles`, the S3 case of `readings_fetch` | SeaweedFS (S3 on :8333), which only the compose stack provides | not covered here |
-| `leaf_security` | Docker and the image `zebridge-leaf-nats:2.15.0-security` | not covered here |
+| `leaf_security` | Docker and the image `zebridge-leaf-nats:2.15.4-security` | not covered here |
 
 If a scenario outside this table fails, its log (`run.py` prints the path) is what to send.
 
