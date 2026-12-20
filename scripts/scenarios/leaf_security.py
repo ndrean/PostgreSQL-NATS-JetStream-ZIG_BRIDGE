@@ -23,8 +23,9 @@ import nats
 from rotate_client_key import client_creds as mint_client
 
 BRIDGE = pathlib.Path(os.environ.get("ZB_BRIDGE_BIN", zb.ROOT / "zig-out/bin/bridge"))
-SERVER = "nats:2.15.0-alpine"
-SUPERVISED = "zebridge-leaf-nats:2.15.0-security"
+NATS_VERSION = os.environ.get("ZB_NATS_VERSION", "2.15.0")   # 2.15.4 changed the mirrors' reply subjects: run both
+SERVER = f"nats:{NATS_VERSION}-alpine"
+SUPERVISED = f"zebridge-leaf-nats:{NATS_VERSION}-security"
 CLIENT = "natsio/nats-box:0.20.0"
 
 
