@@ -45,7 +45,14 @@
       #sqlout th { position: sticky; top: 0; background: Canvas; }
       #closest { font-size: 13px; }
       #closest ol { margin: 4px 0 0; padding-left: 20px; }
-      #closestBtn.armed { outline: 2px solid #1f6feb; }
+      #closestBtn.armed, #planAdd.armed { outline: 2px solid #1f6feb; }
+      #planbox { display: grid; gap: 6px; }
+      #planbox[open] { display: grid; }
+      #planbox summary { cursor: pointer; font-weight: 600; }
+      #planbox .claim { font-size: 12px; opacity: .75; margin: 4px 0; }
+      #jobs { display: grid; gap: 4px; }
+      #proposal { font-size: 13px; }
+      #proposal ul { margin: 4px 0; padding-left: 18px; }
       .target { font-size: 22px; line-height: 22px; text-align: center; filter: drop-shadow(0 0 2px #fff); }
       .depot { width: 14px; height: 14px; background: #333; border: 2px solid #fff; box-sizing: border-box; }
       /* A phone: the panel a fixed 40 % of the screen, scrolling inside; the map the rest,
@@ -71,6 +78,15 @@
       <div id="eta"></div>
       <button id="closestBtn" title="then tap a place on the map">Closest truck…</button>
       <div id="closest"></div>
+      <details id="planbox">
+        <summary>Plan the day (VROOM)</summary>
+        <p class="claim">Tap the deliveries, then <b>Propose</b>: VROOM shares them between the parked trucks, each within what its battery holds above 10 %, back to its depot. <b>Commit</b> sends them.</p>
+        <button id="planAdd">+ Deliveries</button>
+        <div id="jobs"></div>
+        <button id="propose" disabled>Propose</button>
+        <div id="proposal"></div>
+        <button id="commit" disabled>Commit the plan</button>
+      </details>
       <div id="detail"></div>
       <div id="notice"></div>
       <div id="status">connecting…</div>

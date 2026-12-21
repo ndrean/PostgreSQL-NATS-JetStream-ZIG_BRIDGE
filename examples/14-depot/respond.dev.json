@@ -1,0 +1,13 @@
+{
+  "url": "nats://127.0.0.1:4222",
+  "creds": "../../scripts/native/creds/pois.creds",
+  "db": "/tmp/zb-depot-respond.sqlite3",
+  "name": "depot-dev",
+  "queue": "routing",
+  "tenants": ["_default"],
+  "questions": {
+    "route":  { "http": "http://127.0.0.1:8002/route" },
+    "matrix": { "http": "http://127.0.0.1:8002/sources_to_targets" },
+    "plan":   { "http": "http://127.0.0.1:3000/" }
+  }
+}
