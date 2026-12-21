@@ -83,9 +83,11 @@ const truckLayer = L.layerGroup().addTo(map);
 /// `heading`: a mid-route start's direction of travel, degrees from north (Valhalla's own field).
 /// `charger` or `place`: the row it was picked from. `fresh`: a place drafted here, not
 /// inserted yet — never part of a leg that is sent.
-type Point = { lat: number; lng: number; label: string; charger?: string; place?: string; fresh?: true; heading?: number };
-/// `stops`: the places between from and to, in order (a delivery round).
-type Leg = { from: Point; stops?: Point[]; to: Point; started_at: string };
+/// `kw`: a charger's fastest connector, kept in the leg so every screen charges the truck alike.
+type Point = { lat: number; lng: number; label: string; charger?: string; place?: string; fresh?: true; heading?: number; kw?: number };
+/// `stops`: the places between from and to, in order (a delivery round). `soc`: the battery
+/// at the start, 0..1 (a leg written before batteries: full).
+type Leg = { from: Point; stops?: Point[]; to: Point; started_at: string; soc?: number };
 type Register<T> = { v: T; t: string; w: string };
 type Plan = { leg?: Register<Leg> };
 /// What the next charger click fills: From, To, a stop by its index, or a new stop.
@@ -93,13 +95,15 @@ type Active = 'from' | 'to' | 'add' | number;
 /// This browser's own plan per truck: chosen, not yet sent.
 type Draft = { from?: Point; stops?: Point[]; to?: Point };
 const draft = new Map<string, Draft>();
-type Truck = { id: string; name: string; depot: Point; plan: Plan };
+/// The battery: capacity, consumption, and the most it takes from an AC and a DC charger.
+type Battery = { kwh: number; perKm: number; ac: number; dc: number };
+type Truck = { id: string; name: string; depot: Point; plan: Plan; battery: Battery };
 /// A charger, or a place (`place` set: a row of `places`, its label as the title).
 type Charger = { id: string; title: string; town: string | null; lat: number; lng: number; max_power_kw: number | null; place?: boolean };
 
 const pointOf = (c: Charger): Point => c.place
   ? { lat: c.lat, lng: c.lng, label: c.title, place: c.id }
-  : { lat: c.lat, lng: c.lng, label: `${c.title}${c.town ? ` · ${c.town}` : ''}`, charger: c.id };
+  : { lat: c.lat, lng: c.lng, label: `${c.title}${c.town ? ` · ${c.town}` : ''}`, charger: c.id, ...(c.max_power_kw ? { kw: Number(c.max_power_kw) } : {}) };
 
 // ── trucks: rows, and what this browser wrote that the row does not show yet ─────
 const trucks = new Map<string, Truck>();
@@ -113,7 +117,8 @@ const viewPlan = (id: string): Plan => ({ ...(trucks.get(id)?.plan ?? {}), ...(m
 
 async function readTrucks(): Promise<void> {
   const rows = await zb.query(
-    `SELECT t.id, t.name, t.plan, c.id AS depot_id, c.title, c.town, c.lat, c.lng
+    `SELECT t.id, t.name, t.plan, t.battery_kwh, t.kwh_per_km, t.max_ac_kw, t.max_dc_kw,
+            c.id AS depot_id, c.title, c.town, c.lat, c.lng, c.max_power_kw
      FROM trucks t JOIN charge_points c ON c.id = t.depot WHERE t.deleted_at IS NULL ORDER BY t.id`,
   );
   for (const r of rows) {
@@ -122,7 +127,10 @@ async function readTrucks(): Promise<void> {
     const before = trucks.get(r.id)?.plan ?? {};
     trucks.set(r.id, {
       id: r.id, name: r.name, plan,
-      depot: { lat: r.lat, lng: r.lng, label: `${r.title}${r.town ? ` · ${r.town}` : ''}`, charger: r.depot_id },
+      depot: { lat: r.lat, lng: r.lng, label: `${r.title}${r.town ? ` · ${r.town}` : ''}`, charger: r.depot_id,
+               ...(r.max_power_kw ? { kw: Number(r.max_power_kw) } : {}) },
+      // A replica from before the battery columns, or a row not filled yet: a typical small truck.
+      battery: { kwh: Number(r.battery_kwh ?? 80), perKm: Number(r.kwh_per_km ?? 0.35), ac: Number(r.max_ac_kw ?? 11), dc: Number(r.max_dc_kw ?? 50) },
     });
     // Say what someone else changed, and drop what the row now holds of mine.
     const m = mine.get(r.id);
@@ -202,8 +210,8 @@ let online = false;
 const legKey = (leg: Leg) => JSON.stringify([leg.from.lat, leg.from.lng, leg.from.heading ?? null,
   (leg.stops ?? []).map((p) => [p.lat, p.lng]), leg.to.lat, leg.to.lng]);
 
-/// Valhalla's shapes are Google's encoded polyline at 6 decimals (not 5).
-function decodePolyline6(s: string): L.LatLngTuple[] {
+/// Google's encoded polyline: Valhalla's shapes have 6 decimals, VROOM's route lines 5.
+function decodePolyline(s: string, scale = 1e6): L.LatLngTuple[] {
   const out: L.LatLngTuple[] = [];
   let i = 0, lat = 0, lng = 0;
   while (i < s.length) {
@@ -213,7 +221,7 @@ function decodePolyline6(s: string): L.LatLngTuple[] {
       const delta = value & 1 ? ~(value >> 1) : value >> 1;
       if (axis === 0) lat += delta; else lng += delta;
     }
-    out.push([lat / 1e6, lng / 1e6]);
+    out.push([lat / scale, lng / scale]);
   }
   return out;
 }
@@ -246,7 +254,7 @@ async function askRoute(leg: Leg): Promise<Route> {
   const stopAt: number[] = [];
   let t = 0;
   a.trip.legs.forEach((lg: any, li: number) => {
-    const pts = decodePolyline6(lg.shape);
+    const pts = decodePolyline(lg.shape);
     // Index 0 of this leg is the last point of the line so far (the stop itself).
     const base = li === 0 ? 0 : line.length - 1;
     line.push(...(li === 0 ? pts : pts.slice(1)));
@@ -283,10 +291,11 @@ function positionAt(r: Route, elapsed: number): L.LatLngTuple {
 }
 
 /// The position and the stretch of line it is on (`i` → `i + 1`).
-function locate(r: Route, elapsed: number): { at: L.LatLngTuple; i: number } {
+/// `d`: the metres driven so far, which the battery is drained by.
+function locate(r: Route, elapsed: number): { at: L.LatLngTuple; i: number; d: number } {
   const last = r.line.length - 1;
-  if (elapsed <= 0) return { at: r.line[0], i: 0 };
-  if (elapsed >= r.seconds) return { at: r.line[last], i: Math.max(0, last - 1) };
+  if (elapsed <= 0) return { at: r.line[0], i: 0, d: 0 };
+  if (elapsed >= r.seconds) return { at: r.line[last], i: Math.max(0, last - 1), d: r.cum[last] };
   const m = r.maneuvers.find((x) => elapsed < x.t0 + x.time) ?? r.maneuvers[r.maneuvers.length - 1];
   const f = m.time > 0 ? (elapsed - m.t0) / m.time : 1;
   const target = r.cum[m.b] + f * (r.cum[m.e] - r.cum[m.b]);
@@ -295,7 +304,7 @@ function locate(r: Route, elapsed: number): { at: L.LatLngTuple; i: number } {
   const span = r.cum[i + 1] - r.cum[i];
   const g = span > 0 ? (target - r.cum[i]) / span : 0;
   const [a, b] = [r.line[i], r.line[Math.min(i + 1, last)]];
-  return { at: [a[0] + g * (b[0] - a[0]), a[1] + g * (b[1] - a[1])], i: Math.min(i, Math.max(0, last - 1)) };
+  return { at: [a[0] + g * (b[0] - a[0]), a[1] + g * (b[1] - a[1])], i: Math.min(i, Math.max(0, last - 1)), d: target };
 }
 
 /// The truck's direction of travel, in degrees clockwise from north: the bearing of the
@@ -320,6 +329,53 @@ function whereIs(t: Truck): L.LatLngTuple {
   if (!leg) return [t.depot.lat, t.depot.lng];
   const r = routeFor(leg);
   return r ? positionAt(r, elapsedOf(leg)) : [leg.from.lat, leg.from.lng];
+}
+
+// ── the battery: computed like the position, from the leg and the clock ────────
+/// Never sent while the truck drives: every screen drains it by the distance driven and
+/// charges it on a charger, so all show the same number. A new leg stores the level at its
+/// start (`soc`), which carries it from one leg to the next.
+/// shortcut: one consumption per truck and a flat charging power (no temperature, no taper
+/// past 80 %); upgrade with the readings of a real truck.
+const RESERVE = 0.10;
+
+/// What a charger gives this truck: the lower of the charger and the truck's AC or DC limit
+/// (43 kW and over is a DC fast charger, as on the map). A place is not a charger: 0.
+const chargeKw = (t: Truck, p: Point) => (p.kw ? Math.min(p.kw, p.kw >= 43 ? t.battery.dc : t.battery.ac) : 0);
+
+/// The level, 0..1, `elapsed` seconds into the leg: drained by the metres driven, then
+/// charged at To if To is a charger, up to full.
+function socAt(t: Truck, leg: Leg | undefined, r: Route | null, elapsed: number): number {
+  if (!leg) return 1;   // never sent anywhere: parked, full, at its depot
+  const start = leg.soc ?? 1;
+  if (!r) return start;
+  const used = (km: number) => (km * t.battery.perKm) / t.battery.kwh;
+  if (elapsed < r.seconds) return Math.max(0, start - used(locate(r, elapsed).d / 1000));
+  const arrived = Math.max(0, start - used(r.cum[r.cum.length - 1] / 1000));
+  return Math.min(1, arrived + (chargeKw(t, leg.to) * (elapsed - r.seconds)) / 3600 / t.battery.kwh);
+}
+
+function socNow(t: Truck): number {
+  const leg = viewPlan(t.id).leg?.v;
+  return socAt(t, leg, leg ? routeFor(leg) : null, leg ? elapsedOf(leg) : 0);
+}
+
+/// "🔋 72 % · 47 kWh", and what happens next: the level at arrival, or charging.
+function batteryText(t: Truck): string {
+  const soc = socNow(t);
+  const kwh = (soc * t.battery.kwh).toFixed(0);
+  let text = `🔋 ${Math.round(soc * 100)} % · ${kwh} of ${t.battery.kwh} kWh`;
+  const leg = viewPlan(t.id).leg?.v;
+  const r = leg ? routeFor(leg) : null;
+  if (leg && r) {
+    if (elapsedOf(leg) < r.seconds) {
+      const end = socAt(t, leg, r, r.seconds);
+      text += ` · ${Math.round(end * 100)} % at arrival${end < RESERVE ? ' ⚠️ below the 10 % reserve' : ''}`;
+    } else if (soc < 1 && chargeKw(t, leg.to) > 0) {
+      text += ` · charging at ${chargeKw(t, leg.to)} kW`;
+    }
+  }
+  return text;
 }
 
 // ── drawing ────────────────────────────────────────────────────────────────────
@@ -364,8 +420,8 @@ async function refresh(): Promise<void> {
 
 function truckPopup(t: Truck): string {
   const leg = viewPlan(t.id).leg?.v;
-  if (!leg) return `<b>${t.name}</b><br>at its depot<br>${t.depot.label}`;
-  return `<b>${t.name}</b><br>${tripText(t) ?? `to ${leg.to.label}<br>route…`}`;
+  if (!leg) return `<b>${t.name}</b><br>at its depot<br>${t.depot.label}<br>${batteryText(t)}`;
+  return `<b>${t.name}</b><br>${tripText(t) ?? `to ${leg.to.label}<br>route…`}<br>${batteryText(t)}`;
 }
 
 /// The truck has reached the final To of its current leg.
@@ -408,7 +464,7 @@ function tripText(t: Truck): string | null {
 function showEta() {
   const t = trucks.get(selected);
   const text = t && tripText(t);
-  eta.textContent = text ? `${t!.name}: ${text}` : '';
+  eta.textContent = t ? `${t.name}: ${text ? `${text} · ` : ''}${batteryText(t)}` : '';
 }
 
 // ── the panel ──────────────────────────────────────────────────────────────────
@@ -590,6 +646,13 @@ async function nearestTo(at: L.LatLng): Promise<{ c: Charger; px: number } | nul
 
 map.on('click', (e: L.LeafletMouseEvent) => {
   if (closestArmed) { void closestTo(e.latlng.lat, e.latlng.lng, 'the place tapped'); return; }
+  if (planArmed) {
+    void nearestTo(e.latlng).then((best) => {
+      const { lat, lng } = e.latlng;
+      addJob(best ? pointOf(best.c) : { lat, lng, label: `place ${lat.toFixed(4)}, ${lng.toFixed(4)}`, place: crypto.randomUUID(), fresh: true });
+    });
+    return;
+  }
   if (active === null) return;
   void nearestTo(e.latlng).then((best) => {
     if (best) { pick(best.c); return; }
@@ -600,6 +663,7 @@ map.on('click', (e: L.LeafletMouseEvent) => {
 
 function pick(c: Charger) {
   if (closestArmed) { void closestTo(c.lat, c.lng, pointOf(c).label); return; }
+  if (planArmed) { addJob(pointOf(c)); return; }
   // A place tapped while nothing waits for a point: its own popup, to remove it.
   if (c.place && active === null) { placePopup(c); return; }
   fill(pointOf(c));
@@ -722,7 +786,8 @@ async function trace() {
     showPanel();
     return;
   }
-  setRegister(t.id, 'leg', { from, stops, to: end, started_at: new Date().toISOString() });
+  // The battery as it is now: the new leg drains it from here (computed before the leg changes).
+  setRegister(t.id, 'leg', { from, stops, to: end, started_at: new Date().toISOString(), soc: Math.round(socNow(t) * 1e4) / 1e4 });
   draft.delete(t.id);   // sent: the panel shows the trip as it stands now
   active = null;
   void drawChargers();
@@ -829,6 +894,144 @@ async function closestTo(lat: number, lng: number, label: string) {
   } catch (e) {
     closestBox.textContent = `no answer: ${(e as Error).message}`;
   }
+}
+
+// ── plan the day: VROOM over the routing service, then one leg per truck ──────
+/// The deliveries are a draft in this browser, like From and To: a tap on a place or a
+/// charger adds it, a tap elsewhere drafts a new place (saved on Commit). Propose asks
+/// `query._default.plan` — VROOM, which asks Valhalla — who delivers what, in what order.
+/// The answer is a proposal: nothing is written. Commit writes each planned truck's leg
+/// (from where it is, through its deliveries, back to its depot), as Trace route does, so
+/// every screen sees the trucks leave.
+///
+/// The battery is the constraint: each truck may drive what it holds above the 10 % reserve,
+/// the way back to its depot included (VROOM counts it in `max_distance`). A truck on the
+/// road is left out: it is planned once it has arrived.
+type Proposal = { routes: { t: Truck; stops: Point[]; km: number; seconds: number; line: L.LatLngTuple[] }[]; left: Point[]; ms: number; by: string };
+const jobs: Point[] = [];
+let planArmed = false;
+let proposal: Proposal | null = null;
+const planLayer = L.layerGroup().addTo(map);
+const planAddBtn = el('planAdd') as HTMLButtonElement;
+const proposeBtn = el('propose') as HTMLButtonElement;
+const commitBtn = el('commit') as HTMLButtonElement;
+const jobsBox = el('jobs'), proposalBox = el('proposal');
+/// A delivery takes 5 minutes at the door.
+const SERVICE_S = 300;
+
+planAddBtn.addEventListener('click', () => {
+  planArmed = !planArmed;
+  planAddBtn.classList.toggle('armed', planArmed);
+  planAddBtn.textContent = planArmed ? 'Tap the deliveries… (press to stop)' : '+ Deliveries';
+  if (planArmed) { active = null; closestArmed = false; showPanel(); }
+});
+
+function addJob(p: Point) {
+  if (jobs.some((j) => j.lat === p.lat && j.lng === p.lng)) return;
+  jobs.push(p);
+  proposal = null;
+  showPlan();
+}
+
+/// The truck's start for a plan: where it is now, a Point the leg can keep.
+function startOf(t: Truck): Point {
+  const leg = viewPlan(t.id).leg?.v;
+  if (!leg) return t.depot;
+  // Only parked trucks are planned: at its last To — or at the leg's start if that leg
+  // never got a route (the truck never left, as trace() reads it too).
+  const r = routes.get(legKey(leg));
+  return r && r !== 'asking' && 'error' in r ? leg.from : leg.to;
+}
+
+function showPlan() {
+  planLayer.clearLayers();
+  jobsBox.innerHTML = '';
+  jobs.forEach((p, k) => {
+    const row = document.createElement('div');
+    row.className = 'stoprow';
+    const box = document.createElement('div');
+    box.className = 'point';
+    box.textContent = `D${k + 1} · ${p.label}${p.fresh ? ' (new)' : ''}`;
+    const x = document.createElement('button');
+    x.textContent = '✕';
+    x.title = 'remove this delivery';
+    x.addEventListener('click', () => { jobs.splice(k, 1); proposal = null; showPlan(); });
+    row.append(box, x);
+    jobsBox.append(row);
+    L.marker([p.lat, p.lng], { icon: L.divIcon({ className: 'stopmark', html: `<span style="background:#555">D${k + 1}</span>`, iconSize: [24, 18] }), zIndexOffset: 400 })
+      .bindTooltip(`delivery ${k + 1} · ${p.label}`).addTo(planLayer);
+  });
+  proposeBtn.disabled = !jobs.length || !online;
+  commitBtn.disabled = !proposal?.routes.length;
+  if (!proposal) { proposalBox.textContent = ''; return; }
+  for (const r of proposal.routes) {
+    L.polyline(r.line, { color: colourOf(r.t.id), weight: 4, opacity: 0.8, dashArray: '8 6', interactive: false }).addTo(planLayer);
+  }
+  proposalBox.innerHTML = `<b>Proposal</b> (${proposal.ms} ms · by ${escapeHtml(proposal.by)}):<ul>${proposal.routes.map((r) => {
+    const back = socNow(r.t) - (r.km * r.t.battery.perKm) / r.t.battery.kwh;
+    return `<li><span style="color:${colourOf(r.t.id)}">●</span> ${escapeHtml(r.t.name)}: ${r.stops.map((p) => `D${jobs.indexOf(p) + 1}`).join(' → ')} · ${r.km.toFixed(1)} km · ${fmtMin(r.seconds)} · back at ${Math.round(back * 100)} %</li>`;
+  }).join('')}</ul>${proposal.left.length ? `<span style="color:#b35900">not planned (no truck has the range or the time): ${proposal.left.map((p) => `D${jobs.indexOf(p) + 1}`).join(', ')}</span>` : 'every delivery is planned'}`;
+}
+
+proposeBtn.addEventListener('click', () => { void propose(); });
+async function propose() {
+  const parked = [...trucks.values()].filter((t) => !enRoute(t.id));
+  if (!parked.length) { proposalBox.textContent = 'every truck is on the road: nothing to plan with'; return; }
+  proposeBtn.disabled = true;
+  proposalBox.textContent = `asking VROOM for ${parked.length} truck(s), ${jobs.length} deliveries…`;
+  const t0 = performance.now();
+  try {
+    const a = await zb.request('query._default.plan', {
+      vehicles: parked.map((t, i) => {
+        const s = startOf(t);
+        // The range above the reserve, in metres: what VROOM may give this truck, return included.
+        const range = Math.max(0, socNow(t) - RESERVE) * t.battery.kwh / t.battery.perKm * 1000;
+        return { id: i + 1, description: t.id, profile: 'truck', start: [s.lng, s.lat], end: [t.depot.lng, t.depot.lat], max_distance: Math.floor(range) };
+      }),
+      jobs: jobs.map((p, k) => ({ id: k + 1, location: [p.lng, p.lat], service: SERVICE_S })),
+    }, 30_000);
+    if (a.error || a.code !== 0) throw new Error(String(a.error ?? a.detail ?? `code ${a.code}`).slice(0, 200));
+    proposal = {
+      routes: (a.routes ?? []).map((r: any) => ({
+        t: parked[r.vehicle - 1],
+        stops: r.steps.filter((s: any) => s.type === 'job').map((s: any) => jobs[s.job - 1]),
+        km: (r.distance ?? 0) / 1000, seconds: r.duration,
+        line: r.geometry ? decodePolyline(r.geometry, 1e5) : [],
+      })),
+      left: (a.unassigned ?? []).map((u: any) => jobs[u.id - 1]),
+      ms: Math.round(performance.now() - t0), by: a.by ?? '?',
+    };
+  } catch (e) {
+    proposal = null;
+    proposalBox.textContent = `no plan: ${(e as Error).message}`;
+    proposeBtn.disabled = false;
+    return;
+  }
+  showPlan();
+}
+
+commitBtn.addEventListener('click', () => { void commit(); });
+/// One leg per planned truck, as Trace route writes it: the new places first, then the leg.
+async function commit() {
+  if (!proposal) return;
+  commitBtn.disabled = true;
+  try {
+    for (const r of proposal.routes) {
+      if (enRoute(r.t.id)) continue;   // sent somewhere since the proposal: left as it is
+      // Saved into the proposal itself: a Commit pressed again does not insert a place twice.
+      for (let i = 0; i < r.stops.length; i++) r.stops[i] = await confirmPlace(r.stops[i]);
+      const { heading: _, ...from } = startOf(r.t);
+      setRegister(r.t.id, 'leg', { from, stops: r.stops, to: r.t.depot, started_at: new Date().toISOString(), soc: Math.round(socNow(r.t) * 1e4) / 1e4 });
+    }
+  } catch (e) {
+    proposalBox.textContent = `not committed: ${(e as Error).message}`;
+    return;
+  }
+  const left = proposal.left;
+  proposal = null;
+  jobs.splice(0, jobs.length, ...left);   // what was not planned stays, for another try
+  showPlan();
+  void drawChargers();
 }
 
 // ── what does my fleet do? SQL on the replica ──────────────────────────────────
@@ -949,6 +1152,7 @@ try {
 }
 const tConnected = performance.now();
 online = true;
+showPlan();   // Propose needs the connection
 zb.onChange('charge_points', () => { void drawChargers(); });
 zb.onChange('places', () => { void drawChargers(); });
 await readTrucks();

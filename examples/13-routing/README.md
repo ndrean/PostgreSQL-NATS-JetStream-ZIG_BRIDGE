@@ -1,7 +1,7 @@
 # 13 — routing as a ZeBridge service: Valhalla behind `zb-respond`
 
 Valhalla, the OpenStreetMap routing engine, answering over NATS: a phone asks `route`, `matrix`
-or `tour` and gets Valhalla's answer, with no Python, no HTTP endpoint exposed, and PostgreSQL
+or `tour` and gets Valhalla's answer (and `plan`, VROOM's: [14-depot](../14-depot)), with no Python, no HTTP endpoint exposed, and PostgreSQL
 never asked. `zb-respond` (libzb, a native binary) serves the questions and forwards each to the
 Valhalla server beside it.
 
