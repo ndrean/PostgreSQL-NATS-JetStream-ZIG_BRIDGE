@@ -120,7 +120,9 @@ async def follow(r: Readings, tenant: str, creds: str, ready: threading.Event):
         try:
             msg = await sub.next_msg(timeout=0.2)
             row = common.reading(msg)
-            if row is not None:
+            # Already in a file: a first start follows the stream from its beginning while the
+            # archiver catches up, and inserting what the view filters out cost minutes and memory.
+            if row is not None and row["stream_seq"] > r.covers:
                 batch.append(row)
             if len(batch) < 1000:
                 continue
