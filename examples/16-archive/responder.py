@@ -16,6 +16,7 @@ Questions, on query.<tenant>.<name>:
     count                         {"rows", "archived", "hot", "covers_up_to", "files"}
     per_minute {"kind", "minutes": 10}   {"columns", "rows"}: count and average per minute
     latest     {"kind"}           {"columns", "rows"}: each sensor's last reading
+    export     {"sensor_id", "hours": 1} {"csv"}: one sensor's average per minute, a column per kind
 
     NATS_URL=… python3 examples/16-archive/responder.py --tenant acme --creds readings-acme.creds
 
@@ -23,7 +24,7 @@ One credential, `bridge --mint-responder --name readings-acme --tenant acme`: it
 the questions and reads acme's readings and manifests. NATS_CREDS, when set, is used for
 the stream and the manifest instead (a stack whose responder grants predate readings).
 """
-import argparse, asyncio, os, pathlib, sys, threading
+import argparse, asyncio, csv, io, os, pathlib, sys, threading
 
 import duckdb
 import nats
@@ -56,6 +57,7 @@ class Readings:
             QUALIFY row_number() OVER (PARTITION BY sensor_id, kind, sensor_ts ORDER BY stream_seq DESC) = 1""")
 
     def manifest(self, m: dict):
+        # shortcut: every file the manifest names is fetched and kept; prune by date before months of history.
         files = common.fetch_files(m["files"], self.cache)   # outside the lock: may download
         with self.lock:
             self.files, self.covers = files, m["covers_up_to"]
@@ -118,7 +120,9 @@ async def follow(r: Readings, tenant: str, creds: str, ready: threading.Event):
         try:
             msg = await sub.next_msg(timeout=0.2)
             row = common.reading(msg)
-            if row is not None:
+            # Already in a file: a first start follows the stream from its beginning while the
+            # archiver catches up, and inserting what the view filters out cost minutes and memory.
+            if row is not None and row["stream_seq"] > r.covers:
                 batch.append(row)
             if len(batch) < 1000:
                 continue
@@ -180,10 +184,29 @@ def main():
         return r.query("SELECT sensor_id, arg_max(value, sensor_ts) AS value, max(sensor_ts) AS sensor_ts "
                        "FROM readings WHERE kind = ? GROUP BY 1 ORDER BY 1", (q["kind"],))
 
+    def export(q: dict, tenant: str):
+        # A report as a driver would send it: a line per minute, a column per kind, archive and
+        # hot tail alike (the view). Pivoted here, not by DuckDB's PIVOT: its kinds would be read
+        # by a first query outside the parameters.
+        own(tenant)
+        hours = min(max(int(q.get("hours", 1)), 1), 24 * 31)
+        long = r.query("SELECT strftime(date_trunc('minute', sensor_ts) AT TIME ZONE 'UTC', '%Y-%m-%d %H:%M') AS minute, "
+                       "kind, round(avg(value), 2) FROM readings WHERE sensor_id = ? AND sensor_ts >= now() - to_hours(?) "
+                       "GROUP BY 1, 2 ORDER BY 1", (str(q["sensor_id"]), hours))["rows"]
+        kinds = sorted({k for _, k, _ in long})
+        table: dict[str, dict] = {}
+        for minute, kind, avg in long:
+            table.setdefault(minute, {})[kind] = avg
+        out = io.StringIO()
+        w = csv.writer(out, lineterminator="\n")
+        w.writerow(["minute_utc", *kinds])
+        w.writerows([m, *(row.get(k, "") for k in kinds)] for m, row in table.items())
+        return {"csv": out.getvalue()}
+
     with ZeBridge(nats_url=url, creds_path=a.creds, ca_file=os.environ.get("NATS_TLS_CA"),
                   db_path=str(pathlib.Path(a.cache) / "zb.sqlite3"), client_id=f"readings-{a.tenant}", heartbeat_ms=0) as zb:
-        n = zb.serve([a.tenant], {"count": count, "per_minute": per_minute, "latest": latest}, queue=a.queue)
-        print(f"answering count, per_minute, latest on query.{a.tenant}.<name> ({n} subject(s))", flush=True)
+        n = zb.serve([a.tenant], {"count": count, "per_minute": per_minute, "latest": latest, "export": export}, queue=a.queue)
+        print(f"answering count, per_minute, latest, export on query.{a.tenant}.<name> ({n} subject(s))", flush=True)
         zb.wait()
 
 

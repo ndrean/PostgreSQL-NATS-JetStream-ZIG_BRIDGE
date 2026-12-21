@@ -102,6 +102,51 @@ Then:
    row, the depots, the fast chargers per town. With **live** on, a truck sent anywhere
    re-runs the query.
 
+## 4. The temperatures
+
+Each truck carries three simulated probes, published over MQTT every 2 seconds. A truck's popup shows them; **Temperatures…** opens their graphs over the last ten minutes, and a target. The default target is -18 °C, and the probes then read between -18.1 and -18.0. Set it to -15: the truck warms up within seconds, and above the shipment's limit (-17 °C) every screen shows a red alarm and a red truck, until the target is reset.
+
+A probe that stops sending is an alarm too, until someone gives a reason for it: a list, or "Other" with a text. The probe then shows the reason in orange on every screen. A reason covers one outage: if the probe comes back and stops again, the alarm returns. It never covers heat, nor all three probes silent at once: then nobody knows the temperature. To silence a probe of the simulation, `echo truck-1/temp-2 >> /tmp/zb-temperatures.silent`; empty the file to bring it back.
+
+- **The decisions are data.** `shipment_settings` holds a shipment's target and limit, `sensor_acks` the reasons given, with the moment the outage began and the moment of the tap (maybe offline). PostgreSQL refuses an empty reason and any change to one already given. A device that only writes reasons, a driver's phone, can list `sensor_acks` among its on-demand tables: its writes are sent, and it keeps no copy of the history.
+- **The readings are not.** They stay in NATS (`READINGS__default`, one day) and never reach PostgreSQL. A browser has no right to read that stream: it asks `query._default.temperatures` every 2 seconds, for what came after the last reading it has. A probe silent for 15 seconds shows "no temperature signal", never its last value.
+
+[`temperatures.py`](temperatures.py) plays the trucks and answers the question. It needs the MQTT listener in nats-server, which requires a server name:
+
+```
+server_name: hub
+mqtt {
+  host: "127.0.0.1"
+  port: 1883
+}
+```
+
+Then one credential per truck, and the service's own:
+
+```sh
+mkdir devices
+for i in 1 2 3 4 5; do bridge --mint-sensor --name truck-$i --store operator.store > devices/truck-$i.creds; done
+bridge --mint-responder --name temperatures --tenant _default --store operator.store > temperatures.creds
+pip install zebridge nats-py nkeys paho-mqtt     # nkeys: nats-py needs it for .creds
+NATS_URL=… ./temperatures.py --creds temperatures.creds --devices devices
+```
+
+### Send data: the record, from the archive
+
+**Send data** shows the selected truck's last hour as CSV, a line per minute and a column per probe (the average), as a driver would send a report. It comes from the archive, not from the page's ten minutes: the [16-archive](../16-archive/README.md) archiver writes the readings as Parquet files in S3 or R2, and its responder answers `query._default.export` from those files plus the readings not yet archived, in DuckDB. A reading is counted once on either side of the boundary.
+
+Two more processes and two more credentials, beside `temperatures.py`:
+
+```sh
+bridge --mint-archiver --name archiver-default --tenant _default --store operator.store > archiver.creds
+bridge --mint-responder --name readings-default --tenant _default --store operator.store > readings.creds
+export NATS_URL=… S3_ENDPOINT=https://ACCOUNT.r2.cloudflarestorage.com S3_BUCKET=zb-events AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=…
+NATS_CREDS=archiver.creds bridge_archiver --tenant _default --flush-s 300 &
+python3 ../16-archive/responder.py --tenant _default --creds readings.creds --cache /var/cache/zb-readings &
+```
+
+A flush every 5 minutes keeps the files few (288 a day); the export does not wait for it.
+
 ## What it measured
 
 On 2026-10-06 and 07, the page on a laptop and two phones, the hub on a VPS (Supabase, the bridge, NATS, Valhalla):

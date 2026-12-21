@@ -27,6 +27,7 @@
 /// `?as=<name>` keeps a separate identity and replica (two editors in one browser).
 import L from 'leaflet';
 import { ZeBridge, NotEnrolled, mergeRegisters } from '@zebridge/client';
+import { alarmOf, startTemperatures, temperatureText } from './temperatures.ts';
 
 const T0 = performance.now();
 const NANTES: L.LatLngTuple = [47.2184, -1.5536];
@@ -52,7 +53,7 @@ const zb = new ZeBridge({
   invite: qs.get('invite') ?? undefined,
   // `?as=<name>`: a separate identity and replica, so two people can share one browser.
   dbPath: qs.get('as') ? `depot-${qs.get('as')}.sqlite3` : 'depot.sqlite3',
-  tables: ['charge_points', 'trucks', 'places'],
+  tables: ['charge_points', 'trucks', 'places', 'shipment_settings', 'sensor_acks'],
 });
 (window as any).zb = zb;
 
@@ -331,6 +332,8 @@ const PALETTE = ['#d1361f', '#1f6feb', '#1a7f37', '#8e44ad', '#d68910', '#00838f
 const colourOf = (id: string) => PALETTE[Math.max(0, [...trucks.keys()].indexOf(id)) % PALETTE.length];
 
 async function refresh(): Promise<void> {
+  // The markers are made again: an open popup must survive it (a click selects, which redraws).
+  const opened = [...truckMarkers].find(([, mk]) => mk.isPopupOpen())?.[0];
   routeLayer.clearLayers();
   truckLayer.clearLayers();
   truckMarkers.clear();
@@ -357,6 +360,7 @@ async function refresh(): Promise<void> {
         .on('click', () => selectTruck(t.id))
         .addTo(truckLayer);
       truckMarkers.set(t.id, mk);
+      if (t.id === opened) mk.openPopup();
     }
   }
   showPanel();
@@ -364,8 +368,9 @@ async function refresh(): Promise<void> {
 
 function truckPopup(t: Truck): string {
   const leg = viewPlan(t.id).leg?.v;
-  if (!leg) return `<b>${t.name}</b><br>at its depot<br>${t.depot.label}`;
-  return `<b>${t.name}</b><br>${tripText(t) ?? `to ${leg.to.label}<br>route…`}`;
+  const temps = `<br><span class="temps">${temperatureText(t.id)}</span><br><a href="#temperatures">graphs and target</a>`;
+  if (!leg) return `<b>${t.name}</b><br>at its depot<br>${t.depot.label}${temps}`;
+  return `<b>${t.name}</b><br>${tripText(t) ?? `to ${leg.to.label}<br>route…`}${temps}`;
 }
 
 /// The truck has reached the final To of its current leg.
@@ -384,6 +389,10 @@ setInterval(() => {
     const t = trucks.get(id);
     const at = t && whereIs(t);
     if (at) mk.setLatLng(at);
+    mk.getElement()?.classList.toggle('hot', alarmOf(id) !== null);
+    // Its text only: Leaflet's own update() would pan the map back to it every second.
+    const temps = mk.isPopupOpen() && mk.getPopup()!.getElement()?.querySelector('.temps');
+    if (temps) temps.innerHTML = temperatureText(id);
     const now = arrivedOf(id);
     if (arrivedSeen.has(id) && arrivedSeen.get(id) !== now) arrival = true;
     arrivedSeen.set(id, now);
@@ -949,6 +958,11 @@ try {
 }
 const tConnected = performance.now();
 online = true;
+startTemperatures(zb, {
+  trucks: () => [...trucks.values()],
+  selected: () => selected,
+  select: selectTruck,
+});
 zb.onChange('charge_points', () => { void drawChargers(); });
 zb.onChange('places', () => { void drawChargers(); });
 await readTrucks();

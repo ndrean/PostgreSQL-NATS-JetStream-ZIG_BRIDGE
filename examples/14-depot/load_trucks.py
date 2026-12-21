@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""The depot demo's tables: `trucks` (five seeded) and `places`, both published.
+"""The depot demo's tables: `trucks` (five seeded), `places`, `shipment_settings` (one per truck)
+and `sensor_acks`, all published.
 
     examples/14-depot/load_trucks.py                     # the local database
     ADMIN_DATABASE_URL=postgresql://… examples/14-depot/load_trucks.py   # a remote one (Supabase)
@@ -13,7 +14,11 @@ the trip under way, {from, stops, to, started_at}, written when a route is trace
 charger, drafts one, and the page inserts it when the route through it is traced. They
 live in their own table so that a reload of the chargers never touches them.
 
-Both public, and writable from the edge. Run it again at any time: the tables and their
+A shipment's cold-chain decisions: its `target` and `max_temp` (°C), and the reasons given for a
+silent probe, one per outage (`silent_since` is the probe's last reading). A reason is never
+empty, and once given it cannot be changed: PostgreSQL refuses both, whoever writes.
+
+All public, and writable from the edge. Run it again at any time: the tables and their
 publication are checked, a truck already there keeps its plan, and places are kept.
 """
 import argparse, os, subprocess, sys
@@ -49,6 +54,41 @@ CREATE TABLE IF NOT EXISTS public.places (
   updated_at  timestamptz NOT NULL DEFAULT now(),
   deleted_at  timestamptz
 );
+
+-- One shipment per truck in this demo: the settings follow the shipment, not the truck.
+CREATE TABLE IF NOT EXISTS public.shipment_settings (
+  id          text PRIMARY KEY,                                 -- 'SH-truck-1'
+  truck_id    text NOT NULL REFERENCES public.trucks (id),
+  target      real NOT NULL DEFAULT -18 CHECK (target BETWEEN -30 AND 10),
+  max_temp    real NOT NULL DEFAULT -17 CHECK (max_temp BETWEEN -30 AND 10),
+  updated_at  timestamptz NOT NULL DEFAULT now(),
+  deleted_at  timestamptz
+);
+
+-- Why a probe is silent, given by whoever saw it. Only added: the key is minted by the page.
+CREATE TABLE IF NOT EXISTS public.sensor_acks (
+  id            uuid PRIMARY KEY,
+  shipment_id   text NOT NULL REFERENCES public.shipment_settings (id),
+  sensor_id     text NOT NULL,                                  -- 'truck-1/temp-2'
+  silent_since  timestamptz NOT NULL,                           -- this outage, not the next
+  reason        text NOT NULL CHECK (length(btrim(reason)) BETWEEN 3 AND 200),
+  acked_at      timestamptz NOT NULL,                           -- the tap, maybe offline
+  updated_at    timestamptz NOT NULL DEFAULT now(),
+  deleted_at    timestamptz
+);
+
+-- A reason given is history: only its tombstone may change (the nightly cleaner, the sweeper).
+CREATE OR REPLACE FUNCTION public.sensor_acks_kept() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF (NEW.shipment_id, NEW.sensor_id, NEW.silent_since, NEW.reason, NEW.acked_at)
+     IS DISTINCT FROM (OLD.shipment_id, OLD.sensor_id, OLD.silent_since, OLD.reason, OLD.acked_at) THEN
+    RAISE EXCEPTION 'a reason given for a silent probe cannot be changed';
+  END IF;
+  RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS sensor_acks_kept ON public.sensor_acks;
+CREATE TRIGGER sensor_acks_kept BEFORE UPDATE ON public.sensor_acks
+  FOR EACH ROW EXECUTE FUNCTION public.sensor_acks_kept();
 """
 
 
@@ -66,7 +106,10 @@ SEED = "INSERT INTO public.trucks (id, name, depot)\nVALUES\n" + ",\n".join(
     f"  ('{i}', '{n}', (SELECT id FROM public.charge_points WHERE deleted_at IS NULL "
     f"ORDER BY power(lat - {lat}, 2) + power((lng - {lng}) * cos(radians({lat})), 2) LIMIT 1))"
     for i, n, _, lat, lng in TRUCKS
-) + "\nON CONFLICT (id) DO NOTHING;\n"
+) + "\nON CONFLICT (id) DO NOTHING;\n" + """
+INSERT INTO public.shipment_settings (id, truck_id) SELECT 'SH-' || id, id FROM public.trucks
+ON CONFLICT (id) DO NOTHING;
+"""
 
 LIST = """
 SELECT t.id || '  ' || t.name || '  depot: ' || c.title || coalesce(' (' || c.town || ')', '')
@@ -116,11 +159,12 @@ def main():
 DO $$ DECLARE refusal text; BEGIN
   SELECT string_agg(r, '; ') INTO refusal FROM ({enable(t, reason)}) AS e(r);
   IF refusal IS NOT NULL THEN RAISE EXCEPTION 'zebridge_enable refused {t}: %', refusal; END IF;
-END $$;""" for t, reason in [("trucks", "the depot demo''s trucks"), ("places", "the depot demo''s places")])
+END $$;""" for t, reason in [("trucks", "the depot demo''s trucks"), ("places", "the depot demo''s places"),
+                  ("shipment_settings", "the depot demo''s cold-chain settings"), ("sensor_acks", "the depot demo''s reasons for a silent probe")])
     script = "BEGIN;\n" + DDL + guard + "\n" + SEED + LIST + ("ROLLBACK;" if a.check else "COMMIT;")
     out = psql(script)
     print("\n".join(l for l in out.splitlines() if l.strip()))
-    print("(--check: rolled back, nothing kept)" if a.check else "trucks, places: published — public, writable from the edge")
+    print("(--check: rolled back, nothing kept)" if a.check else "trucks, places, shipment_settings, sensor_acks: published — public, writable from the edge")
 
 
 if __name__ == "__main__":
