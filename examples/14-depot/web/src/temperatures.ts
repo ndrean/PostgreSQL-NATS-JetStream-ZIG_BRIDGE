@@ -171,6 +171,22 @@ export function startTemperatures(zb: ZeBridge, host: Host): void {
   el<HTMLFormElement>('tempForm').addEventListener('submit', (e) => { e.preventDefault(); set(target.valueAsNumber); });
   el('tempReset').addEventListener('click', () => set(TARGET));
   truck.addEventListener('change', () => { host.select(truck.value); show(); });
+  // The record, not this screen's ten minutes: the archive's responder (examples/16-archive)
+  // answers from Parquet in the bucket plus the readings not yet archived.
+  const send = el<HTMLButtonElement>('tempSend'), out = el('tempCsv');
+  send.addEventListener('click', async () => {
+    send.disabled = true;
+    out.hidden = false;
+    out.textContent = 'asking the archive…';
+    try {
+      const a = await zb.request('query._default.export', { sensor_id: host.selected(), hours: 1 }) as { csv?: string; error?: string };
+      out.textContent = a.error ?? a.csv ?? '';
+    } catch (e) {
+      out.textContent = `the archive did not answer: ${e instanceof Error ? e.message : e}`;
+    } finally {
+      send.disabled = false;
+    }
+  });
   const route = () => { view.hidden = location.hash !== '#temperatures'; show(); };
   addEventListener('hashchange', route);
   new ResizeObserver(() => plots.forEach((u) => u.setSize(size()))).observe(view);

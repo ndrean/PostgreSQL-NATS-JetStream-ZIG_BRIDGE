@@ -131,6 +131,22 @@ pip install zebridge nats-py nkeys paho-mqtt     # nkeys: nats-py needs it for .
 NATS_URL=… ./temperatures.py --creds temperatures.creds --devices devices
 ```
 
+### Send data: the record, from the archive
+
+**Send data** shows the selected truck's last hour as CSV, a line per minute and a column per probe (the average), as a driver would send a report. It comes from the archive, not from the page's ten minutes: the [16-archive](../16-archive/README.md) archiver writes the readings as Parquet files in S3 or R2, and its responder answers `query._default.export` from those files plus the readings not yet archived, in DuckDB. A reading is counted once on either side of the boundary.
+
+Two more processes and two more credentials, beside `temperatures.py`:
+
+```sh
+bridge --mint-archiver --name archiver-default --tenant _default --store operator.store > archiver.creds
+bridge --mint-responder --name readings-default --tenant _default --store operator.store > readings.creds
+export NATS_URL=… S3_ENDPOINT=https://ACCOUNT.r2.cloudflarestorage.com S3_BUCKET=zb-events AWS_ACCESS_KEY_ID=… AWS_SECRET_ACCESS_KEY=…
+NATS_CREDS=archiver.creds bridge_archiver --tenant _default --flush-s 300 &
+python3 ../16-archive/responder.py --tenant _default --creds readings.creds --cache /var/cache/zb-readings &
+```
+
+A flush every 5 minutes keeps the files few (288 a day); the export does not wait for it.
+
 ## What it measured
 
 On 2026-10-06 and 07, the page on a laptop and two phones, the hub on a VPS (Supabase, the bridge, NATS, Valhalla):
