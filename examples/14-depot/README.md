@@ -12,7 +12,7 @@ Two flows meet on the page:
   that are not chargers, added from the map.
 - **Questions**, answered on the hub: `query._default.route` goes to the routing service of
   [13-routing](../13-routing), which forwards it to Valhalla. Valhalla knows roads only: the page
-  sends coordinates and draws the line it gets back. `query._default.plan` goes to VROOM, which shares deliveries between trucks (and asks Valhalla for the distances).
+  sends coordinates and draws the line it gets back.
 
 PostgreSQL holds the decisions, never the routes. A route's line, about 2,000 points, is computed
 by each browser from its trip, and the truck is moved along it by each browser too: every screen
@@ -47,14 +47,6 @@ the truck's position at that moment: A → B becomes AB → C, or AB → C → B
 with the truck's heading, so Valhalla carries on forward rather than plan a U-turn, and a browser
 that opens later does not have to replay the old leg.
 
-## The battery
-
-Each truck has its own battery in `trucks`: `battery_kwh`, `kwh_per_km`, and the most it takes from an AC and a DC charger (`max_ac_kw`, `max_dc_kw`). The level is computed like the position, by each browser, never sent: drained by the distance driven along the route, then, once the truck has reached a To that is a charger, charged at the lower of the charger's power and the truck's limit (AC under 43 kW, DC from 43 kW), up to full. A leg stores the level at its start (`soc` in `leg`), so the next leg goes on from there. The panel and the truck's popup show the level, the level at arrival (⚠️ under the 10 % reserve), or the charging power. One consumption per truck and a flat charging power: no temperature, no slowdown past 80 %.
-
-## Plan the day: VROOM
-
-**Plan the day** shares deliveries between the parked trucks. **+ Deliveries**, then tap places or chargers (a tap elsewhere drafts a new place, saved on Commit). **Propose** asks `query._default.plan`: VROOM gets each truck's position, its depot as the end, and as `max_distance` what its battery holds above the 10 % reserve, the way back included. It answers who delivers what, in which order, and what it could not place. The proposal is drawn dashed and written nowhere. **Commit** writes one leg per planned truck, from where it is through its deliveries back to its depot, as **Trace route** does: every screen sees the trucks leave. A delivery takes 5 minutes; a truck on the road is left out until it arrives.
-
 ## 1. The data
 
 The chargers, with their PostGIS `geom` column (enable PostGIS first; on Supabase, `CREATE
@@ -82,25 +74,6 @@ event: `charge_points` has 25 columns, which needs `BASE_BUF=13` (an 8 KB event 
 
 The routing service of [13-routing](../13-routing) answers `query._default.route`: Valhalla and
 `zb-respond`, on the hub here. Its tiles cover Pays de la Loire; a charger outside gets "no route".
-
-VROOM answers `plan`, beside Valhalla on one Docker network (it asks the container named `valhalla`; [`vroom/config.yml`](vroom/config.yml) is mounted as its configuration):
-
-```sh
-docker network create zb-routing
-docker run -d --name valhalla --network zb-routing -p 127.0.0.1:8002:8002 \
-  -v "$PWD/../08-map/valhalla/custom_files:/custom_files" \
-  -e use_tiles_ignore_pbf=True -e force_rebuild=False -e serve_tiles=True \
-  -e build_elevation=False -e build_admins=False -e build_time_zones=False \
-  ghcr.io/gis-ops/docker-valhalla/valhalla:latest
-docker run -d --name vroom --network zb-routing -p 127.0.0.1:3000:3000 \
-  -v "$PWD/vroom:/conf" ghcr.io/vroom-project/vroom-docker:v1.15.0
-```
-
-On the hub, `plan` is one more line of `13-routing/routing.json`. On the dev stack (`scripts/dev/up.sh`), [`respond.dev.json`](respond.dev.json) answers `route`, `matrix` and `plan` with the dev responder's credentials:
-
-```sh
-../../libzb/zig-out/bin/zb-respond respond.dev.json
-```
 
 ## 3. The page
 

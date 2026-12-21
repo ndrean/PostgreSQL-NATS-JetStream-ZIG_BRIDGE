@@ -7,11 +7,7 @@
 
 Each truck is based at a depot: the charge point nearest one town, so `charge_points`
 (examples/08-map/load_chargers.py) must be loaded first. `plan` holds one register, `leg`:
-the trip under way, {from, stops, to, started_at, soc}, written when a route is traced.
-
-Each truck has its battery: capacity (kWh), consumption (kWh/km), and the most it takes on
-an AC and a DC charger (kW). The page drains the battery along the route and charges it on
-a charger. Set from BATTERIES where a column is still NULL: a value changed by hand is kept.
+the trip under way, {from, stops, to, started_at}, written when a route is traced.
 
 `places` are the destinations that are not chargers: a tap on the map, away from any
 charger, drafts one, and the page inserts it when the route through it is traced. They
@@ -34,15 +30,6 @@ TRUCKS = [
     ("truck-5", "Truck 5", "La Roche-sur-Yon", 46.6705, -1.4260),
 ]
 
-# (id, battery kWh, kWh per km, max AC kW, max DC kW): small electric trucks, not one model.
-BATTERIES = [
-    ("truck-1", 65, 0.30, 11, 50),
-    ("truck-2", 80, 0.35, 22, 80),
-    ("truck-3", 80, 0.35, 11, 50),
-    ("truck-4", 100, 0.40, 22, 100),
-    ("truck-5", 65, 0.32, 11, 50),
-]
-
 DDL = """
 CREATE TABLE IF NOT EXISTS public.trucks (
   id          text PRIMARY KEY,                                 -- 'truck-1'
@@ -52,11 +39,6 @@ CREATE TABLE IF NOT EXISTS public.trucks (
   updated_at  timestamptz NOT NULL DEFAULT now(),
   deleted_at  timestamptz
 );
--- The battery, added to a table made before it: NULL until filled from BATTERIES.
-ALTER TABLE public.trucks ADD COLUMN IF NOT EXISTS battery_kwh double precision;
-ALTER TABLE public.trucks ADD COLUMN IF NOT EXISTS kwh_per_km  double precision;
-ALTER TABLE public.trucks ADD COLUMN IF NOT EXISTS max_ac_kw   double precision;
-ALTER TABLE public.trucks ADD COLUMN IF NOT EXISTS max_dc_kw   double precision;
 
 -- A destination that is not a charger. The key is minted by the page that adds it.
 CREATE TABLE IF NOT EXISTS public.places (
@@ -84,16 +66,10 @@ SEED = "INSERT INTO public.trucks (id, name, depot)\nVALUES\n" + ",\n".join(
     f"  ('{i}', '{n}', (SELECT id FROM public.charge_points WHERE deleted_at IS NULL "
     f"ORDER BY power(lat - {lat}, 2) + power((lng - {lng}) * cos(radians({lat})), 2) LIMIT 1))"
     for i, n, _, lat, lng in TRUCKS
-) + "\nON CONFLICT (id) DO NOTHING;\n" + (
-    "UPDATE public.trucks t SET battery_kwh = coalesce(t.battery_kwh, b.kwh), kwh_per_km = coalesce(t.kwh_per_km, b.per_km),\n"
-    "  max_ac_kw = coalesce(t.max_ac_kw, b.ac), max_dc_kw = coalesce(t.max_dc_kw, b.dc)\nFROM (VALUES\n"
-    + ",\n".join(f"  ('{i}', {k}, {c}, {ac}, {dc})" for i, k, c, ac, dc in BATTERIES)
-    + "\n) AS b(id, kwh, per_km, ac, dc)\n"
-    "WHERE t.id = b.id AND (t.battery_kwh IS NULL OR t.kwh_per_km IS NULL OR t.max_ac_kw IS NULL OR t.max_dc_kw IS NULL);\n")
+) + "\nON CONFLICT (id) DO NOTHING;\n"
 
 LIST = """
 SELECT t.id || '  ' || t.name || '  depot: ' || c.title || coalesce(' (' || c.town || ')', '')
-       || '  battery: ' || t.battery_kwh || ' kWh, ' || t.kwh_per_km || ' kWh/km, AC ' || t.max_ac_kw || ' / DC ' || t.max_dc_kw || ' kW'
        || coalesce('  to: ' || (t.plan #>> '{leg,v,to,label}'), '')
 FROM public.trucks t JOIN public.charge_points c ON c.id = t.depot
 WHERE t.deleted_at IS NULL ORDER BY t.id;
