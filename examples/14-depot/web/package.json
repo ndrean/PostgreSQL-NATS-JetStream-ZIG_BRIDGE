@@ -9,21 +9,21 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@msgpack/msgpack": "^3.0.0-beta.1",
-    "@nats-io/jetstream": "^3.4.0",
-    "@nats-io/kv": "^3.4.0",
-    "@nats-io/nats-core": "^3.4.0",
+    "@msgpack/msgpack": "^3.1.3",
+    "@nats-io/jetstream": "3.4.0",
+    "@nats-io/kv": "3.4.0",
+    "@nats-io/nats-core": "3.4.0",
     "@nats-io/obj": "3.4.0",
+    "@zebridge/client": "link:../../../zb-client-ts",
     "fzstd": "0.1.1",
     "leaflet": "^1.9.4",
     "sqlocal": "^0.18.0",
     "uplot": "^1.6.32",
-    "uuid": "^14.0.1",
-    "@zebridge/client": "link:../../../zb-client-ts"
+    "uuid": "^14.0.3"
   },
   "devDependencies": {
-    "@types/leaflet": "^1.9.12",
-    "typescript": "^5.7.2",
-    "vite": "^8.2.0"
+    "@types/leaflet": "^1.9.23",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.4"
   }
 }
