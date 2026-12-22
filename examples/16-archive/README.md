@@ -97,7 +97,7 @@ Send requests through libzb to `query.<tenant>.<name>`:
 
 | Name | Parameters | Answer |
 | --- | --- | --- |
-| `count` | `{}` | Total, archived and hot row counts; archive position; file count |
+| `count` | `{}` | Total, archived and hot row counts; rows the hot tail holds in memory (`held`); archive position; file count |
 | `per_minute` | `{"kind": "temperature", "minutes": 10}` | Count and average per minute |
 | `latest` | `{"kind": "temperature"}` | Latest value and timestamp for each sensor |
 | `export` | `{"sensor_id": "truck42", "hours": 1}` | `{"csv"}`: that sensor's average per minute, one column per kind |
