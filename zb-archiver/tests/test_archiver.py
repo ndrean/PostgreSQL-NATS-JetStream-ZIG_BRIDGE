@@ -137,7 +137,8 @@ class ParquetTests(unittest.TestCase):
     CSV = ('"acme","s1","temp",1.5,1700000000000,1700000000001,1\n'
            '"acme","s1","temp",2.5,1700000000000,1700000000002,2\n'   # resent: the later one stays
            '"acme","s,2","temp",3.0,1700000000500,1700000000003,3\n')
-    SUMMARY = dict(messages=3, rows=3, first_seq=1, first_row_seq=1, last_seq=3, first_ms=1700000000000)
+    SUMMARY = dict(messages=3, rows=3, first_seq=1, first_row_seq=1, last_seq=3, first_ms=1700000000000,
+                   min_ms=1700000000000, max_ms=1700000000500)
 
     def flush(self, s3, **kw):
         import tempfile
@@ -155,7 +156,8 @@ class ParquetTests(unittest.TestCase):
         self.assertEqual(code, ExitCode.STOPPED)
         key = "acme/readings/2023-11-14/000000000001-000000000003.parquet"
         self.assertEqual(manifest["files"], [{"key": key, "rows": 2, "bytes": len(s3.objects[("b", key)]),
-                                              "first_seq": 1, "last_seq": 3}])
+                                              "first_seq": 1, "last_seq": 3,
+                                              "min_ms": 1700000000000, "max_ms": 1700000000500}])
         self.assertEqual(manifest["covers_up_to"], 3)
         with tempfile.TemporaryDirectory() as d:
             f = pathlib.Path(d, "x.parquet")
@@ -257,7 +259,7 @@ class TimeZoneTests(unittest.TestCase):
             csv.write_text('"acme","s1","temp",1.5,1700000000000,1700000000123,1\\n"acme","s1","temp",2.5,0,253402300799999,2\\n')
             s3 = S3()
             m = {{"covers_up_to": 0, "files": [], "schema": 1}}
-            summary = dict(messages=2, rows=2, first_seq=1, first_row_seq=1, last_seq=2, first_ms=1700000000000)
+            summary = dict(messages=2, rows=2, first_seq=1, first_row_seq=1, last_seq=2, first_ms=1700000000000, min_ms=0, max_ms=1700000000000)
             assert archiver.flush_csv(ArchiverConfig(tenant="acme", bucket="b", say=lambda *a, **k: None), s3, m, str(csv), summary) == 0
             p = pathlib.Path(d, "x.parquet"); p.write_bytes(s3.body)
             print(json.dumps(duckdb.sql(f"SELECT epoch_ms(sensor_ts), epoch_ms(received_at) FROM read_parquet('{{p}}') ORDER BY stream_seq").fetchall()))

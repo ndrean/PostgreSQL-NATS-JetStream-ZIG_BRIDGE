@@ -6,7 +6,8 @@
     stream READINGS_<tenant> after covers_up_to ─▶ hot tail ┘
 
 It holds nothing durable. At start it reads the manifest, fetches the Parquet files it names
-(once: they never change) and follows the stream from `covers_up_to + 1` into the hot tail.
+(once: they never change; with --days, only the period's, by their max_ms) and follows the
+stream from `covers_up_to + 1` into the hot tail.
 When the archiver moves the manifest (read by exact key each second), the new files join
 the view and the hot rows they cover leave it: a reading is counted once, from Parquet or
 from the tail, never both.
@@ -24,7 +25,7 @@ One credential, `bridge --mint-responder --name readings-acme --tenant acme`: it
 the questions and reads acme's readings and manifests. NATS_CREDS, when set, is used for
 the stream and the manifest instead (a stack whose responder grants predate readings).
 """
-import argparse, asyncio, csv, io, os, pathlib, sys, threading
+import argparse, asyncio, csv, io, os, pathlib, sys, threading, time
 
 import duckdb
 import nats
@@ -37,8 +38,8 @@ from zebridge import ZeBridge
 class Readings:
     """The DuckDB side: Parquet files + hot tail, behind one view, under one lock."""
 
-    def __init__(self, cache: pathlib.Path):
-        self.cache = cache
+    def __init__(self, cache: pathlib.Path, days: float | None = None):
+        self.cache, self.days = cache, days
         self.db = duckdb.connect()
         self.lock = threading.Lock()
         self.files: list[pathlib.Path] = []
@@ -57,11 +58,15 @@ class Readings:
             QUALIFY row_number() OVER (PARTITION BY sensor_id, kind, sensor_ts ORDER BY stream_seq DESC) = 1""")
 
     def manifest(self, m: dict):
-        # shortcut: every file the manifest names is fetched and kept; prune by date before months of history.
-        files = common.fetch_files(m["files"], self.cache)   # outside the lock: may download
+        # With --days, only the files holding a reading of that period: a file's max_ms says so
+        # without opening it. A file written before the bounds existed has none and is kept.
+        # shortcut: a file that leaves the period stays in the cache folder; prune it there before years of history.
+        floor = time.time() * 1000 - self.days * 86_400_000 if self.days else None
+        wanted = [f for f in m["files"] if floor is None or f.get("max_ms", floor) >= floor]
+        files = common.fetch_files(wanted, self.cache)   # outside the lock: may download
         with self.lock:
             self.files, self.covers = files, m["covers_up_to"]
-            self.archived = sum(f["rows"] for f in m["files"])
+            self.archived = sum(f["rows"] for f in wanted)
             self.db.execute(f"DELETE FROM hot WHERE stream_seq <= {self.covers}")
             self.view()
 
@@ -139,13 +144,14 @@ def main():
     ap.add_argument("--creds", required=True, help="a responder's creds (bridge --mint-responder): answers the questions")
     ap.add_argument("--queue", default="readings")
     ap.add_argument("--cache", default="/var/cache/zb-readings", help="the Parquet files, fetched once")
+    ap.add_argument("--days", type=float, help="serve only files with a reading in the last DAYS days (default: all)")
     a = ap.parse_args()
 
     url = common.nats_url()   # before anything: a container must name its server
     # The cache holds the fetched files and libzb's own small database: a tenant with no
     # archive yet fetches nothing, and libzb could not open its file in a missing folder.
     pathlib.Path(a.cache).mkdir(parents=True, exist_ok=True)
-    r = Readings(pathlib.Path(a.cache))
+    r = Readings(pathlib.Path(a.cache), a.days)
     ready = threading.Event()
     failed: list = []
 

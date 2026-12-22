@@ -122,7 +122,11 @@ pub fn readChunk(gpa: std.mem.Allocator, io: std.Io, js: nats.JetStream, o: Opti
             if (first_ms == null) {
                 first_ms = row.sensor_ms;
                 s.first_row_seq = seq;
+                s.min_ms = row.sensor_ms;
+                s.max_ms = row.sensor_ms;
             }
+            s.min_ms = @min(s.min_ms, row.sensor_ms);
+            s.max_ms = @max(s.max_ms, row.sensor_ms);
             try appendQuoted(&buf, gpa, row.tenant);
             try buf.append(gpa, ',');
             try appendQuoted(&buf, gpa, row.sensor);

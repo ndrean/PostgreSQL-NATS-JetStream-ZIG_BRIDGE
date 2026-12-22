@@ -189,7 +189,7 @@ async def archive_rows(nc, tenant):
 
 
 def shape(m):
-    return m and (m["covers_up_to"], [(f["key"], f["rows"], f["first_seq"], f["last_seq"]) for f in m["files"]])
+    return m and (m["covers_up_to"], [(f["key"], f["rows"], f["first_seq"], f["last_seq"], f["min_ms"], f["max_ms"]) for f in m["files"]])
 
 
 async def reset_archive(js, tenant):

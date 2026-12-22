@@ -5,12 +5,13 @@
 //!
 //! Prints one JSON line on stdout and exits 0:
 //!
-//!   {"messages":N,"rows":R,"skipped":K,"first_seq":F,"first_row_seq":G,"last_seq":L,"first_ms":M}
+//!   {"messages":N,"rows":R,"skipped":K,"first_seq":F,"first_row_seq":G,"last_seq":L,"first_ms":M,"min_ms":A,"max_ms":B}
 //!
 //! `messages` is what the stream delivered, `rows` what was a reading (readings_decode.zig),
 //! `skipped` the rest. `first_seq`/`last_seq` are the stream sequences of the first and last
 //! MESSAGE, so the caller's position moves past a skipped one; `first_ms` is the sensor time of
-//! the first row, `first_row_seq` the sequence of that row (the name of the archive file). The stream is contiguous (it holds only this tenant's readings), so a
+//! the first row, `first_row_seq` the sequence of that row (the name of the archive file),
+//! `min_ms`/`max_ms` the earliest and latest sensor time of the rows (the manifest's bounds). The stream is contiguous (it holds only this tenant's readings), so a
 //! `first_seq` above `--from` means the stream pruned readings before they were read: the caller
 //! decides, this tool reports.
 //!
@@ -135,9 +136,9 @@ fn run(init: std.process.Init) !u8 {
         else => return err,
     };
 
-    var line: [256]u8 = undefined;
-    const out = try std.fmt.bufPrint(&line, "{{\"messages\":{d},\"rows\":{d},\"skipped\":{d},\"first_seq\":{d},\"first_row_seq\":{d},\"last_seq\":{d},\"first_ms\":{d}}}\n", .{
-        sum.messages, sum.rows, sum.messages - sum.rows, sum.first_seq, sum.first_row_seq, sum.last_seq, sum.first_ms,
+    var line: [384]u8 = undefined;
+    const out = try std.fmt.bufPrint(&line, "{{\"messages\":{d},\"rows\":{d},\"skipped\":{d},\"first_seq\":{d},\"first_row_seq\":{d},\"last_seq\":{d},\"first_ms\":{d},\"min_ms\":{d},\"max_ms\":{d}}}\n", .{
+        sum.messages, sum.rows, sum.messages - sum.rows, sum.first_seq, sum.first_row_seq, sum.last_seq, sum.first_ms, sum.min_ms, sum.max_ms,
     });
     try std.Io.File.stdout().writeStreamingAll(io, out);
     return 0;
