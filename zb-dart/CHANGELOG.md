@@ -1,3 +1,7 @@
+## 0.3.6
+
+- No change in the package: its version follows ZeBridge's releases (this one changes the readings archiver).
+
 ## 0.3.5
 
 - A device that comes back after a quiet period follows live changes again at once. In 0.3.4 a message that had merely expired at its saved position was taken for a lost one: libzb then re-opened its consumer at every poll and received no live change until the next snapshot.
