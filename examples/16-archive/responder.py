@@ -14,7 +14,8 @@ from the tail, never both.
 
 Questions, on query.<tenant>.<name>:
 
-    count                         {"rows", "archived", "hot", "covers_up_to", "files"}
+    count                         {"rows", "archived", "hot", "held", "covers_up_to", "files"}
+                                  (held: rows the hot tail keeps in memory)
     per_minute {"kind", "minutes": 10}   {"columns", "rows"}: count and average per minute
     latest     {"kind"}           {"columns", "rows"}: each sensor's last reading
     export     {"sensor_id", "hours": 1} {"csv"}: one sensor's average per minute, a column per kind
@@ -177,7 +178,8 @@ def main():
     def count(q: dict, tenant: str):
         own(tenant)
         rows, hot = r.query(f"SELECT count(*), count(*) FILTER (WHERE stream_seq > {r.covers}) FROM readings")["rows"][0]
-        return {"rows": rows, "archived": rows - hot, "hot": hot, "covers_up_to": r.covers, "files": len(r.files)}
+        held = r.query("SELECT count(*) FROM hot")["rows"][0][0]
+        return {"rows": rows, "archived": rows - hot, "hot": hot, "held": held, "covers_up_to": r.covers, "files": len(r.files)}
 
     def per_minute(q: dict, tenant: str):
         own(tenant)

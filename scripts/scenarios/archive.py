@@ -20,7 +20,9 @@ responder answers from the Parquet files the manifest names plus the stream afte
   H  a remote S3_ENDPOINT without AWS_ACCESS_KEY_ID: a one-line refusal naming the variable,
      never the local dev keys (a misspelled variable fell back to them, silently);
   I  a responder whose files cannot be fetched stops with THAT error, not with "did not
-     answer in 60 s".
+     answer in 60 s";
+  J  readings a file already holds never enter the responder's hot tail: the manifest moves
+     ahead of what the stream has delivered (a first start while the archiver catches up).
 
 Needs: the dev stack (NATS), local S3 (SeaweedFS on 127.0.0.1:8333, keys in
 ~/.config/zebridge/s3.json), boto3 and duckdb in the venv.
@@ -216,6 +218,48 @@ async def main() -> int:
     await common.reset_tenant(js, early)
     await js.delete_stream(common.stream_for(early))
 
+    # J
+    # Without the skip the covered readings were inserted, then hidden by the view: right
+    # answers, but minutes of CPU and 700 MB on the hub's first start (held = 1001 here).
+    skip = "zzskip"
+    await common.ensure_for_tests(js, skip)
+    await common.reset_tenant(js, skip)
+    resp = subprocess.Popen([PY, str(EX / "responder.py"), "--tenant", skip, "--queue", "skipprobe",
+                             "--creds", zb.creds_for("bridge"), "--cache", "/private/tmp/claude-501/archive-skip"],
+                            env=ENV, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    asker = await nats.connect(zb.nats_server(), user_credentials=zb.creds_for("bridge"))
+
+    async def ask(until, tries=40):
+        a = {}
+        for _ in range(tries):
+            try:
+                a = common.decode_answer((await asker.request(f"query.{skip}.count", b"{}", timeout=2)).data)
+                if until(a):
+                    break
+            except Exception:
+                pass
+            await asyncio.sleep(0.5)
+        return a
+
+    try:
+        await ask(lambda a: "rows" in a)   # following its empty stream, no manifest yet
+        _, rev = await common.read_manifest(nc, skip)
+        await common.write_manifest(js, skip, {"covers_up_to": 1000, "files": [], "schema": 1}, rev)
+        await ask(lambda a: a.get("covers_up_to") == 1000)
+        for i in range(1001):   # 1..1000 covered by the manifest, 1001 not
+            await js.publish(f"sensors.{skip}.s{i % 10}.temperature", str(i).encode())
+        a = await ask(lambda a: a.get("rows") == 1)   # 1001 delivered: everything before it was too
+        check(a.get("rows") == 1 and a.get("hot") == 1 and a.get("held") == 1,
+              f"J readings the archive covers stay out of the hot tail: {a}")
+    finally:
+        await asker.close()
+        resp.terminate()
+        out = resp.communicate(timeout=10)[0]
+        if not ok:
+            print(out[-1500:])
+    await common.reset_tenant(js, skip)
+    await js.delete_stream(common.stream_for(skip))
+
     # H
     env_h = {k: v for k, v in ENV.items() if not k.startswith("AWS_")}
     env_h.update(S3_ENDPOINT="https://example.r2.cloudflarestorage.com", AWS_ACCESS_KEY_ID_TYPO="x")
@@ -238,7 +282,7 @@ async def main() -> int:
     await common.reset_tenant(js, TENANT)
     await nc.close()
     import shutil
-    for d in ("archive-check", "archive-resp", "archive-wait", "archive-fail"):
+    for d in ("archive-check", "archive-resp", "archive-wait", "archive-fail", "archive-skip"):
         shutil.rmtree(f"/private/tmp/claude-501/{d}", ignore_errors=True)
     return 0 if ok else 1
 
