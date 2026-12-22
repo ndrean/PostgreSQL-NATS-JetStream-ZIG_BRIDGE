@@ -102,6 +102,19 @@
       loop: "{{ zb_services }}"
       when: zb_installed is changed and not ansible_check_mode
 
+    # Units installed by hand, outside these roles, that run a packaged binary or libzb: a
+    # process keeps the old file until it restarts (an archiver kept writing files without
+    # their time bounds), so each one this host has restarts too.
+    - name: Which units this host has
+      ansible.builtin.service_facts:
+
+    - name: The hand-installed units → restarted too
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        state: restarted
+      loop: [zebridge-admission, zebridge-archiver, zebridge-readings, zebridge-temperatures]
+      when: zb_installed is changed and not ansible_check_mode and (item ~ '.service') in ansible_facts.services
+
     - name: The old copies gone (/usr/local/bin comes first in PATH)
       ansible.builtin.file:
         path: "{{ item }}"
