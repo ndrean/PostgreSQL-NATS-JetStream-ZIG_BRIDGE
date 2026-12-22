@@ -1192,6 +1192,8 @@ A write must name its tenant when the principal belongs to several: the tenant g
 fills an omitted value only from a single membership and refuses the ambiguous case
 (`check_violation`).
 
+**A row's tenant never changes.** An UPDATE that moves a row to another tenant is refused (`check_violation`, trigger `zebridge_tenant_fixed_t`). The UPDATE would reach only the new tenant's stream, and the old tenant's deltas cannot see a row that is no longer its own: the old tenant's replicas would keep it as it was, and so would replicas seeded from its chain until its next full. A change of custody is a new row in the new tenant, for example a handover table with one row per tenant holding its part of a shipment. One exception: a value that was never a usable tenant (a legacy row the bridge dropped) is corrected by an UPDATE, since no replica holds it.
+
 The NATS grant on this key is scoped to the client's own principal (`$KV.tenants.alice`, never a wildcard) ➡ a leaked credential discloses only that principal's own tenant.
 
 A client with no tenant-scoped tables skips this step: its reach is `CDC_PUBLIC` only, and every `<tenant>` token below is the fixed `OPEN_TENANT` value.
@@ -2373,7 +2375,8 @@ line above it, so the two directions answer each other.
 | `zebridge_install_write_guards(regclass, version, tombstone, tenant)` | function | attaches the `BEFORE UPDATE` / `BEFORE DELETE` / `BEFORE INSERT OR UPDATE` guards to one table (§7.3) | the version is only true if *every* writer stamps it, not just the bridge |
 | `zebridge_guard_tenant()` | trigger function | on a tenant-routed table, resolves an absent tenant from `zb.principal` through `zebridge_user_tenants` — and fails closed when it cannot | a row with no routable tenant would reach no replica and be flagged by nothing |
 | `zebridge_scope_writes_by_tenant(regclass, text)` | function | RLS for `bridge_writer` plus a unique `REPLICA IDENTITY` index over `(tenant, pk)` | without the index a DELETE carries the key alone and cannot be routed to a tenant (§9) |
-| `zebridge_scope_reads_by_tenant(regclass, text)` | function | RLS for the reader's `SELECT`s, scoped by `zb.tenant` | the generation producer's per-tenant content queries depend on it |
+| `zebridge_scope_reads_by_tenant(regclass, text)` | function | RLS for the reader's `SELECT`s, scoped by `zb.tenant`; installs `zebridge_tenant_fixed_t` | the generation producer's per-tenant content queries depend on it |
+| `zebridge_refuse_tenant_change()` | trigger function | `zebridge_tenant_fixed_t`: refuses an UPDATE that moves a row to another tenant (a never-usable legacy value may be corrected) | the old tenant's replicas would keep the row: a change of custody is a new row (§6, Step 0: "A row's tenant never changes") |
 | `zebridge_tenants_of(regclass, name)` | function | the producer's per-tick tenant set: distinct values in the data ∪ the tenants of `zebridge_user_tenants` | a new tenant's first row creates its chain on the next tick |
 | `zebridge_limits` | table | one row per bridge instance (`slot`, `publication`, `max_row_bytes`), registered at boot by `zebridge_register_limits(...)` | the width budget every guard is baked from — never maintained by hand |
 | `zebridge_register_limits(slot, publication, max_row_bytes)` | function, `SECURITY DEFINER` | the only writer of `zebridge_limits`; called by the reader connection at boot | the reader holds `EXECUTE` and no table write privilege |

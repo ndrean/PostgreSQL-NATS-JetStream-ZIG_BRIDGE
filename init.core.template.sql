@@ -136,6 +136,27 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
+-- A row's tenant never changes. Its CDC goes to the NEW tenant's stream only, and the old
+-- tenant's deltas cannot see a row that is no longer its own: the old tenant's replicas
+-- keep the row as it was, and so do replicas seeded from its chain until the next full
+-- (measured, both clients). A change of custody is a new row in the new tenant (a
+-- handover table), never an UPDATE of the tenant column. One exception: a value that was
+-- never a usable tenant (a legacy row the bridge dropped, OPERATIONS "walls") is corrected
+-- by an UPDATE, and no replica holds it under the old value.
+CREATE OR REPLACE FUNCTION public.zebridge_refuse_tenant_change()
+RETURNS trigger AS $$
+DECLARE
+    was text := to_jsonb(OLD) ->> TG_ARGV[0];
+BEGIN
+    IF was = '' OR was ~ '[\x01-\x20\x7f.*>]' OR octet_length(was) > ${MAX_TENANT_BYTES} THEN
+        RETURN NEW;
+    END IF;
+    RAISE EXCEPTION 'tenant of a row on % never changes (% → %): insert the row in the new tenant instead',
+        TG_TABLE_NAME, was, to_jsonb(NEW) ->> TG_ARGV[0]
+        USING ERRCODE = 'check_violation';
+END;
+$$ LANGUAGE plpgsql;
+
 -- Scope the reader's SELECT by tenant, for the snapshot path — see PROTOCOL.md "The
 -- Connection Flow" Step 0, NOTES.md §1.12 part 1
 --
@@ -185,6 +206,15 @@ BEGIN
 
     -- A tenant table's CDC routes by the tenant, reads scoped or not.
     PERFORM public.zebridge_tenant_replica_identity(tbl, tenant_col);
+
+    -- …so the tenant is part of the row's identity: an UPDATE that moves it is refused.
+    -- Named to fire after zebridge_guard_tenant_t (triggers run by name), which may fill it.
+    EXECUTE format('DROP TRIGGER IF EXISTS zebridge_tenant_fixed_t ON %s', tbl);
+    -- Not `UPDATE OF <col>`: that fires only when the column is in the SET list, and a
+    -- trigger can change it without being there.
+    EXECUTE format('CREATE TRIGGER zebridge_tenant_fixed_t BEFORE UPDATE ON %s FOR EACH ROW '
+                   'WHEN (OLD.%I IS DISTINCT FROM NEW.%I) EXECUTE FUNCTION public.zebridge_refuse_tenant_change(%L)',
+                   tbl, tenant_col, tenant_col, tenant_col);
 
     EXECUTE format('ALTER TABLE %s ENABLE ROW LEVEL SECURITY', tbl);
 
@@ -3068,5 +3098,17 @@ BEGIN
     LOOP
         EXECUTE format('ALTER POLICY %I ON %s USING (%s)', t.polname, t.rel,
             regexp_replace(t.q, 'current_setting\(''([a-z_.]+)''::text, true\)', '(SELECT current_setting(''\1''::text, true))', 'g'));
+    END LOOP;
+    -- A tenant table enabled before zebridge_tenant_fixed_t existed gets it here, so re-applying
+    -- the init SQL closes the tenant move on a running hub (zebridge_scope_reads_by_tenant
+    -- installs it for a table enabled from now on).
+    FOR t IN SELECT to_regclass(format('%I.%I', 'public', c.tbl)) AS rel, c.tenant_col
+               FROM public.zebridge_catalogue c
+              WHERE c.tenant_col IS NOT NULL AND to_regclass(format('%I.%I', 'public', c.tbl)) IS NOT NULL
+    LOOP
+        EXECUTE format('DROP TRIGGER IF EXISTS zebridge_tenant_fixed_t ON %s', t.rel);
+        EXECUTE format('CREATE TRIGGER zebridge_tenant_fixed_t BEFORE UPDATE ON %s FOR EACH ROW '
+                       'WHEN (OLD.%I IS DISTINCT FROM NEW.%I) EXECUTE FUNCTION public.zebridge_refuse_tenant_change(%L)',
+                       t.rel, t.tenant_col, t.tenant_col, t.tenant_col);
     END LOOP;
 END $$;
