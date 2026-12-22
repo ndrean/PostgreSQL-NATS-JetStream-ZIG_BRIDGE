@@ -69,7 +69,7 @@ export fn zba_file_key(tenant: [*]const u8, tenant_len: usize, first_ms: i64, fi
 }
 
 /// A manifest (`ptr`, JSON) with one file added: `{"manifest", "key", "rows", "bytes",
-/// "first_seq", "last_seq"}` → the manifest to write. Keys the archiver does not know are kept.
+/// "first_seq", "last_seq", "min_ms", "max_ms"}` → the manifest to write. Keys the archiver does not know are kept.
 export fn zba_manifest_add(ptr: [*]const u8, len: usize) u64 {
     const a = arena.allocator();
     const args = std.json.parseFromSliceLeaky(Value, a, ptr[0..len], .{}) catch return 0;
@@ -85,6 +85,9 @@ export fn zba_manifest_add(ptr: [*]const u8, len: usize) u64 {
     }.get;
     const key = o.get("key") orelse return 0;
     if (key != .string) return 0;
-    m.addFile(a, key.string, int(o, "rows") orelse return 0, int(o, "bytes") orelse return 0, int(o, "first_seq") orelse return 0, int(o, "last_seq") orelse return 0) catch return 0;
+    const min_ms = o.get("min_ms") orelse return 0;
+    const max_ms = o.get("max_ms") orelse return 0;
+    if (min_ms != .integer or max_ms != .integer) return 0;
+    m.addFile(a, key.string, int(o, "rows") orelse return 0, int(o, "bytes") orelse return 0, int(o, "first_seq") orelse return 0, int(o, "last_seq") orelse return 0, min_ms.integer, max_ms.integer) catch return 0;
     return located(m.serialize(a) catch return 0);
 }

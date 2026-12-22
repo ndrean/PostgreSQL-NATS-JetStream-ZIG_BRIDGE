@@ -120,7 +120,7 @@ async def run(cfg: ArchiverConfig, stop: asyncio.Event | None = None) -> ExitCod
         await nc.close()
 
 
-def upload(cfg, s3, manifest, out, key, size, nrows, first_seq, last_seq) -> ExitCode:
+def upload(cfg, s3, manifest, out, key, size, nrows, summary) -> ExitCode:
     """The file to S3, its size checked there, and its entry in `manifest` (not yet written)."""
     bucket = cfg.bucket or env.bucket()
     s3.upload_file(out, bucket, key)
@@ -131,8 +131,9 @@ def upload(cfg, s3, manifest, out, key, size, nrows, first_seq, last_seq) -> Exi
     cfg.say(f"flushed {nrows} reading(s) to {key} ({size} bytes)", flush=True)
     if cfg.crash_after_upload:
         os._exit(ExitCode.CRASHED)
-    manifest["files"].append({"key": key, "rows": nrows, "bytes": size, "first_seq": first_seq, "last_seq": last_seq})
-    manifest["covers_up_to"] = last_seq
+    manifest["files"].append({"key": key, "rows": nrows, "bytes": size, "first_seq": summary["first_row_seq"],
+                              "last_seq": summary["last_seq"], "min_ms": summary["min_ms"], "max_ms": summary["max_ms"]})
+    manifest["covers_up_to"] = summary["last_seq"]
     return ExitCode.STOPPED
 
 
@@ -173,7 +174,7 @@ def flush_csv(cfg, s3, manifest, csv_path, summary) -> ExitCode:
             f"QUALIFY row_number() OVER (PARTITION BY sensor_id, kind, sensor_ms ORDER BY stream_seq DESC) = 1 "
             f"ORDER BY sensor_ts) TO '{out}' (FORMAT parquet, COMPRESSION zstd)").fetchone()[0]
         size = os.path.getsize(out)
-        return upload(cfg, s3, manifest, out, key, size, nrows, first_seq, last_seq)
+        return upload(cfg, s3, manifest, out, key, size, nrows, summary)
 
 
 async def archive_loop(cfg, nc, js, stream, manifest, rev, start, fetch, stop: asyncio.Event) -> ExitCode:

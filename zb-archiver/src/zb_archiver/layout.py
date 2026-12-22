@@ -3,7 +3,9 @@
     stream   READINGS_<tenant> on sensors.<tenant>.<sensor>.<kind>, payload {"value", "ts_ms"}
              or a bare number. The bridge makes one per tenant at boot.
     manifest NATS KV time_manifests, key <tenant>.readings:
-             {"covers_up_to": <stream seq>, "files": [{"key", "rows", "bytes", "first_seq", "last_seq"}], "schema": 1}
+             {"covers_up_to": <stream seq>, "files": [{"key", "rows", "bytes", "first_seq", "last_seq",
+             "min_ms", "max_ms"}], "schema": 1}; min_ms/max_ms bound the file's sensor times (ms since
+             1970, UTC), so a reader fetches only the files of its period. Older files have neither.
     files    s3://<bucket>/<tenant>/readings/<yyyy-mm-dd>/<first_seq>-<last_seq>.parquet
 
 The manifest is read by DIRECT GET of its exact key and written as a publish on its KV

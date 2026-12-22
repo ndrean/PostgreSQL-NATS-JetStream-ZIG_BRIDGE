@@ -6,7 +6,9 @@
 //!   - where an archive starts on a stream, and when a pruned prefix means lost readings;
 //!   - whether a chunk the reader returned may move the manifest (a hole never does);
 //!   - the manifest: `{"covers_up_to", "files": [{"key", "rows", "bytes", "first_seq",
-//!     "last_seq"}], "schema"}`, other keys kept as they were read;
+//!     "last_seq", "min_ms", "max_ms"}], "schema"}`, other keys kept as they were read;
+//!     `min_ms`/`max_ms` bound the file's sensor times, so a reader fetches only the files
+//!     of the period it serves (files written before them have neither);
 //!   - the file key `<tenant>/readings/<yyyy-mm-dd>/<first_seq>-<last_seq>.parquet`.
 //!
 //! The contract is the archive's (zb-archiver/src/zb_archiver/layout.py names the same
@@ -26,6 +28,9 @@ pub const Summary = struct {
     first_row_seq: u64 = 0,
     last_seq: u64 = 0,
     first_ms: i64 = 0,
+    /// The earliest and latest sensor time of the rows (0 when there is none).
+    min_ms: i64 = 0,
+    max_ms: i64 = 0,
 };
 
 // ─── retention ──────────────────────────────────────────────────────────────────
@@ -165,13 +170,15 @@ pub const Manifest = struct {
     }
 
     /// One file, and the coverage moved to its last sequence. `key` is copied into the arena.
-    pub fn addFile(m: *Manifest, arena: std.mem.Allocator, key: []const u8, rows: u64, bytes: u64, first_seq: u64, last_seq: u64) !void {
+    pub fn addFile(m: *Manifest, arena: std.mem.Allocator, key: []const u8, rows: u64, bytes: u64, first_seq: u64, last_seq: u64, min_ms: i64, max_ms: i64) !void {
         var obj: std.json.ObjectMap = .empty;
         try obj.put(arena, "key", .{ .string = try arena.dupe(u8, key) });
         try obj.put(arena, "rows", .{ .integer = @intCast(rows) });
         try obj.put(arena, "bytes", .{ .integer = @intCast(bytes) });
         try obj.put(arena, "first_seq", .{ .integer = @intCast(first_seq) });
         try obj.put(arena, "last_seq", .{ .integer = @intCast(last_seq) });
+        try obj.put(arena, "min_ms", .{ .integer = min_ms });
+        try obj.put(arena, "max_ms", .{ .integer = max_ms });
         try m.root.object.getPtr("files").?.array.append(.{ .object = obj });
         m.setCoversUpTo(last_seq);
     }
@@ -250,11 +257,11 @@ test "a manifest keeps the keys it does not know" {
     const arena = arena_state.allocator();
     var m = try Manifest.parse(arena, "{\"covers_up_to\": 4, \"files\": [], \"schema\": 1, \"note\": {\"by\": \"ops\"}}");
     try testing.expectEqual(@as(u64, 4), m.coversUpTo());
-    try m.addFile(arena, "acme/readings/x.parquet", 2, 100, 5, 9);
+    try m.addFile(arena, "acme/readings/x.parquet", 2, 100, 5, 9, 1700000000000, 1700000000500);
     m.setCoversUpTo(11);
     const out = try m.serialize(testing.allocator);
     defer testing.allocator.free(out);
-    try testing.expectEqualStrings("{\"covers_up_to\":11,\"files\":[{\"key\":\"acme/readings/x.parquet\",\"rows\":2,\"bytes\":100,\"first_seq\":5,\"last_seq\":9}],\"schema\":1,\"note\":{\"by\":\"ops\"}}", out);
+    try testing.expectEqualStrings("{\"covers_up_to\":11,\"files\":[{\"key\":\"acme/readings/x.parquet\",\"rows\":2,\"bytes\":100,\"first_seq\":5,\"last_seq\":9,\"min_ms\":1700000000000,\"max_ms\":1700000000500}],\"schema\":1,\"note\":{\"by\":\"ops\"}}", out);
 }
 
 test "a manifest the archiver cannot read is not overwritten" {

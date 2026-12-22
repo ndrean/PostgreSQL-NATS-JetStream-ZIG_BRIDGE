@@ -385,7 +385,7 @@ pub const Archiver = struct {
         }
         a.say(.info, "flushed {d} reading(s) to {s} ({d} bytes)", .{ nrows, key, body.len });
         if (a.cfg.crash_after_upload) std.process.exit(@intFromEnum(ExitCode.crashed));
-        try manifest.addFile(arena, key, nrows, body.len, sum.first_row_seq, sum.last_seq);
+        try manifest.addFile(arena, key, nrows, body.len, sum.first_row_seq, sum.last_seq, sum.min_ms, sum.max_ms);
         return .stopped;
     }
 
