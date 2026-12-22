@@ -188,6 +188,7 @@ What you may see on the first start after an upgrade: chains swept and rebuilt (
    cd examples/10-airports/flutter
    mv pubspec_overrides.yaml /tmp/airports_overrides.yaml && flutter pub get && mv /tmp/airports_overrides.yaml pubspec_overrides.yaml
    ```
+7. **Redeploy what bundles a client.** Publishing a package never updates an app that already holds an older one: each runs its old copy until it is rebuilt and deployed. Today that is the depot page (`examples/14-depot/web`: `VITE_ZB_BRIDGE_URL=https://bridge.zebridge.eu pnpm build`, then upload `dist` to the `depot-zebridge` Pages project), the readings responder on the hub (`/opt/zebridge-readings`: `pip install zebridge==<V>` in its venv, restart `zebridge-readings`), and the phone apps (rebuilt by hand). A new app that bundles a client joins this list.
 
 [⬆️](#table-of-contents)
 
