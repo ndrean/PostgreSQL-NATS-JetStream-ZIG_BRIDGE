@@ -33,7 +33,7 @@ function fixture(path = ':memory:') {
   };
   const seq = Object.fromEntries(db.prepare('SELECT stream, last_seq FROM _zebridge_stream_seq').all().map((r) => [String(r.stream), Number(r.last_seq)]));
   Object.assign(c, {
-    outboxInitPromise: Promise.resolve(), reconcileLoaded: false, streamWork: Promise.resolve(),
+    outboxInitPromise: Promise.resolve(), reconcileLoaded: false, streamWork: Promise.resolve(), queuedPass: null,
     globalSyncState: { seq }, hubOnly: new Set(), healedRoutes: new Set(),
     tailGen: new Map(), tailStops: new Map(), tailFilters: new Map(), fenced: new Map(), replacing: new Map(), jointRestored: true, frontiers: new Map(), frontierGated: 0, streamsSubscribed: false, measure: new Measure(() => {}), applyingByChoice: new Set(), syncedTables: new Map([['item', {}]]), ondemandSet: new Set(),
     streamCreated: new Map([['CDC_acme', 'same']]), streamBornEmpty: new Set(), restarted: new Set(), failed: new Set(), nc: {},
@@ -346,4 +346,23 @@ test('a reseed caused by a shared-stream gap rewinds the table\'s own stream to 
     for (const stream of [...c.tailStops.keys()]) await c.stopTail(stream); // their idle timers
     c.nc = null; db.close();
   }
+});
+
+test('stream-pass requests made before a queued pass starts join it; one during a running pass queues one more', async () => {
+  const { c } = fixture();
+  let passes = 0;
+  let release!: () => void;
+  const running = new Promise<void>((r) => { release = r; });
+  let first = true;
+  c.subscribeStreamsOnce = async () => { passes++; if (first) { first = false; await running; } };
+  const a = c.subscribeStreams();          // starts at once and blocks
+  await new Promise((r) => setImmediate(r));
+  assert.equal(passes, 1);
+  // Six tables ask while it runs (their schema, their chain): ONE more pass, not six.
+  const asked = Array.from({ length: 6 }, () => c.subscribeStreams());
+  release();
+  await Promise.all([a, ...asked]);
+  assert.equal(passes, 2);
+  await c.subscribeStreams();              // nothing queued: a request is served by a new pass
+  assert.equal(passes, 3);
 });

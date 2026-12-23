@@ -5296,8 +5296,20 @@ export class ZeBridge {
 
   // ── the main orchestration: gap check → seed → CDC ────────────────────────
 
+  /// A pass queued and not yet started: it reads the state when it runs, so a request made
+  /// meanwhile joins it. Without this, a first connect queued one full pass per table (after
+  /// its schema, after its chain), each opening a consumer on every stream: 13 passes for six
+  /// tables, 0.4 s apart over a 21 ms link. A request during a RUNNING pass still queues one.
+  private queuedPass: Promise<void> | null = null;
+
   private subscribeStreams(): Promise<void> {
-    return this.changeStreams(() => this.subscribeStreamsOnce());
+    if (this.queuedPass) return this.queuedPass;
+    const pass = this.changeStreams(() => {
+      this.queuedPass = null;
+      return this.subscribeStreamsOnce();
+    });
+    this.queuedPass = pass;
+    return pass;
   }
 
   private async subscribeStreamsOnce() {
