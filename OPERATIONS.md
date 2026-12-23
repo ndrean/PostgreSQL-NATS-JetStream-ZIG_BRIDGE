@@ -27,6 +27,7 @@ The reference for running ZeBridge: the CLI, the doctor (`--diagnose`), what nee
 - [A power loss on the NATS machine](#a-power-loss-on-the-nats-machine)
 - [Sweeper](#sweeper)
 - [Slots](#slots)
+- [One database per client](#one-database-per-client)
 - [Architecture \& Internals](#architecture--internals)
   - [The main loop PG/ZB/NATS](#the-main-loop-pgzbnats)
   - [The NATS/Consumer loop](#the-natsconsumer-loop)
@@ -744,6 +745,28 @@ The Sweeper captures this lifecycle to emit lightweight telemetry about the garb
 ## Slots
 
 See [Replication slot management](#replication-slot-management) for details about the CLI slot management tools `--view-slot(s)` and `--drop-slot`.
+
+[⬆️](#table-of-contents)
+
+---
+
+## One database per client
+
+Small clients share one database, each with its own tenants. A client given its own database on the same PostgreSQL server needs one more step: roles belong to the server, and `CONNECT` is granted to `PUBLIC` by default, so another client's login can open the database and read its catalogue (table and function names), though not its rows.
+
+Lock each client database as the administrator, when it is created and whenever its roles change (repeating it is harmless):
+
+```sh
+psql "<admin url>" -v db=client_b -v roles='client_b_portal, client_b_writer' -f deploy/postgres/lock_database.sql
+```
+
+It revokes `CONNECT` from `PUBLIC`, grants it to the roles named, then ends every open connection to the database whose role may no longer open one. That last step matters behind a pooler: a revoke does not close connections already open, and Supavisor's transaction pool kept one open, so another client's login still got in until it was ended. Then check the whole server, from any database:
+
+```sh
+psql "<admin url>" -f deploy/postgres/audit_connect.sql
+```
+
+It lists the databases still open to `PUBLIC` and the connections opened before a revoke; on a server holding one database per client, both lists are empty. Tested on Supabase (PostgreSQL 17): after the lock, another client's login is refused directly and through Supavisor in session and transaction mode, and the client's own login still connects. Supabase's own `postgres` database is left out: its services connect through `PUBLIC`'s grant. A client that must share nothing at all gets its own Supabase project (its own server).
 
 [⬆️](#table-of-contents)
 
