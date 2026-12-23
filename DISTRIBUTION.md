@@ -187,6 +187,8 @@ builds the packages and tarballs for both architectures, the images, and a draft
 
 Nothing reaches apt or a registry before the release is published.
 
+The draft is the workflow's, and it is made last: wait for `release.yml` to finish, then publish the draft titled "ZeBridge <version>" by `github-actions[bot]`, with its 11 files. Never draft a release by hand: publishing an empty one starts the same workflows, and `apt.yml` fails with "no assets to download". If a `release.yml` job fails (a runner never came, a repository was down), rerun the failed jobs: the draft appears when they pass.
+
 The repository is signed with the GPG key "ZeBridge packages" (Ed25519), held in the GitHub
 repository's secrets (`APT_GPG_KEY`, `APT_GPG_PASSPHRASE`) and on the release machine. Keep a
 copy of it somewhere safe (`gpg --export-secret-keys --armor "ZeBridge packages"`): a new key
