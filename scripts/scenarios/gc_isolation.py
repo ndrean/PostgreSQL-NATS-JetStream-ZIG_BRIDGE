@@ -32,6 +32,10 @@ stack (a disposable database, its own nats-server, its own bridge), with real sw
   7. A TOMBSTONED FAMILY (tombstone_children.py's reap, moved here: a short-retention pass moves a
      database's floor for good, so it never runs on a shared one) is reaped children first, in bounded
      batches of 1000, and the streams hear nothing.
+  8. A TABLE THE SWEEPER CANNOT REAP (a trigger refusing its DELETE, as an application guard does
+     when it forgets the sweeper): the pass says so (`1 failed`) and `--once` exits 1; the
+     tombstone stays; with the trigger gone the next pass reaps it and exits 0. Before, the error
+     line was the only sign: the pass counted the table as swept and exited 0.
 
 Usage:  python scripts/scenarios/gc_isolation.py
 Needs PostgreSQL superuser at 127.0.0.1:5432, nats-server, zig-out/bin/bridge and bridge_sweeper.
@@ -393,6 +397,22 @@ async def run(tmp):
 
         print("── 7. a tombstoned family: children then parent, bounded batches, nothing on the streams", flush=True)
         await family_reap(stack)
+
+        print("── 8. a table the sweeper cannot reap: counted, and --once exits 1", flush=True)
+        plant(stack, "refused", "10 minutes")
+        stack.sql("CREATE FUNCTION public.gc_refuse() RETURNS trigger LANGUAGE plpgsql AS "
+                  "$$ BEGIN RAISE EXCEPTION 'this application refuses the delete of %', OLD.id; END $$;"
+                  f"CREATE TRIGGER gc_refuse_t BEFORE DELETE ON public.{T} FOR EACH ROW EXECUTE FUNCTION public.gc_refuse();")
+        refused = Sweeper(stack, "refused", 1000, once=True)
+        refused.p.wait(timeout=60)
+        check("the pass names the failure and counts it", "GC failed for table" in refused.text() and "(1 failed)" in refused.text())
+        check("--once exits 1 and says why", refused.p.returncode == 1 and "1 table(s) could not be swept" in refused.text())
+        check("the tombstone is still there", present(stack, "refused"))
+        stack.sql(f"DROP TRIGGER gc_refuse_t ON public.{T}; DROP FUNCTION public.gc_refuse();")
+        again = Sweeper(stack, "refused_again", 1000, once=True)
+        again.p.wait(timeout=60)
+        check("with the trigger gone: exit 0, (0 failed), the tombstone reaped",
+              again.p.returncode == 0 and "(0 failed)" in again.text() and not present(stack, "refused"))
     finally:
         for s in sweepers: s.stop()
         if writer:
