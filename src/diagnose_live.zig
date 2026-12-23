@@ -70,6 +70,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, in: Inputs) usize {
     if (in.core_ok) findings += identifierChecks(a, in.conn, in.topo);
     const running = bridgeStatus(a, io, in.bridge_port, &findings);
     findings += slotChecks(a, in.conn, in.slot_name, running);
+    findings += databaseAccessChecks(in.conn);
 
     const endpoint = in.endpoint orelse {
         findings += 1;
@@ -493,6 +494,54 @@ fn slotChecks(a: std.mem.Allocator, conn: *c.PGconn, own: []const u8, running: b
         }
     }
     if (!own_seen) log.info("ℹ️ slot '{s}' does not exist yet: the bridge creates it at its first start", .{own});
+    return findings;
+}
+
+// ── 7b. who may connect to this database ───────────────────────────────────────
+// Roles belong to the server and CONNECT is PUBLIC's by default: on a server holding one
+// database per client, another client's login opens this one and reads its catalogue. A
+// lock (deploy/postgres/lock_database.sql) revokes it; a revoke leaves open connections
+// alone, and a pooler keeps them (measured on Supavisor). Judged from the server itself:
+// this database open while others are locked is a finding (database-per-client in use,
+// this one forgotten); open beside unlocked others is only a warning (a dev cluster, or
+// databases of one owner, cannot be told apart from other clients'). `postgres` stays
+// open: Supabase's own services connect to it through PUBLIC's grant.
+fn databaseAccessChecks(conn: *c.PGconn) usize {
+    const open_acl = "(d.datacl IS NULL OR EXISTS (SELECT 1 FROM aclexplode(d.datacl) x " ++
+        "WHERE x.grantee = 0 AND x.privilege_type = 'CONNECT'))";
+    const res = c.PQexec(conn, "SELECT current_database(), " ++
+        "(SELECT " ++ open_acl ++ "::text FROM pg_database d WHERE d.datname = current_database()), " ++
+        "(SELECT count(*) FROM pg_database d WHERE NOT d.datistemplate AND d.datname NOT IN ('postgres', current_database())), " ++
+        "(SELECT count(*) FROM pg_database d WHERE NOT d.datistemplate AND d.datname NOT IN ('postgres', current_database()) AND NOT " ++ open_acl ++ "), " ++
+        "(SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND usename IS NOT NULL " ++
+        "AND NOT has_database_privilege(usename, datname, 'CONNECT'))");
+    defer c.PQclear(res);
+    if (c.PQresultStatus(res) != c.PGRES_TUPLES_OK or c.PQntuples(res) != 1) {
+        log.warn("⚠️ who may connect to this database: unreadable ({s})", .{std.mem.span(c.PQresultErrorMessage(res))});
+        return 0;
+    }
+    const db = std.mem.span(c.PQgetvalue(res, 0, 0));
+    const open = c.PQgetvalue(res, 0, 1)[0] == 't';
+    const others = std.fmt.parseInt(u64, std.mem.span(c.PQgetvalue(res, 0, 2)), 10) catch 0;
+    const locked = std.fmt.parseInt(u64, std.mem.span(c.PQgetvalue(res, 0, 3)), 10) catch 0;
+    const stale = std.fmt.parseInt(u64, std.mem.span(c.PQgetvalue(res, 0, 4)), 10) catch 0;
+    var findings: usize = 0;
+    if (stale > 0) {
+        findings += 1;
+        log.err("🔴 {d} connection(s) to database '{s}' belong to roles that may no longer connect: opened before a revoke, and kept (a pooler keeps them). End them: psql -v db={s} -v roles='<its roles>' -f deploy/postgres/lock_database.sql", .{ stale, db, db });
+    }
+    if (std.mem.eql(u8, db, "postgres")) {
+        log.info("ℹ️ database 'postgres' stays open to every role (the server's own services connect to it); one database per client applies to the others", .{});
+    } else if (!open) {
+        log.info("✅ database '{s}' is locked: CONNECT is granted to named roles only", .{db});
+    } else if (locked > 0) {
+        findings += 1;
+        log.err("🔴 database '{s}' is open to every role (CONNECT is PUBLIC's) while {d} other database(s) on this server are locked: another client's login can open it and read its catalogue. Lock it: psql -v db={s} -v roles='<its roles, this bridge's included>' -f deploy/postgres/lock_database.sql", .{ db, locked, db });
+    } else if (others > 0) {
+        log.warn("⚠️ database '{s}' is open to every role, and this server holds {d} other database(s): if they belong to other clients, lock each (OPERATIONS \"One database per client\")", .{ db, others });
+    } else {
+        log.info("✅ database '{s}' is the only one on this server besides 'postgres'", .{db});
+    }
     return findings;
 }
 
