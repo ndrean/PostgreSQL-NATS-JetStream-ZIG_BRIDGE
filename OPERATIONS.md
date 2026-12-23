@@ -720,7 +720,7 @@ It uses the `WRITER` role and reaps tombstones older than `GC_THRESHOLD_MS` (7 d
 DATABASE_WRITER_URL=xxx bridge_sweeper [--once]
 ```
 
-💡 `--once` runs a single pass and exits.
+💡 `--once` runs a single pass and exits: 0 when every table was swept, 1 when one could not be (a trigger refusing its DELETE, a lock timeout: `GC failed for table …`, its tombstones stay), 2 when another sweeper holds the lock. A continuous sweeper goes on with the other tables and counts the failures in its first-pass and hourly lines.
 
 **One active sweeper per database.** GC is one promise about the database's history, so one process keeps it. The sweeper holds a session-level advisory lock on its working connection and idles without it: a second sweeper (another bridge's, a forgotten cron) logs `another sweeper holds the database's sweeper lock` and asks again every pass; `--once` says so and exits 2. The lock goes with the connection, so a dropped or reset session stops the sweeping until the lock is held again, and a standby takes over within a pass or two. Connect the sweeper **straight to PostgreSQL**, not through a transaction-pooling proxy (a pooler that swaps the server session under a session lock defeats it; the sweeper asks `pg_locks` at every pass and idles if it no longer holds). Use TCP keepalives, or `idle_session_timeout`, on the server if a dead sweeper's session could linger on a half-open connection.
 
