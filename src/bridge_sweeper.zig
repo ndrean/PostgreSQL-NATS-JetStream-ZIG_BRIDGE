@@ -161,7 +161,8 @@ const usage =
     \\floor, which never decreases). One active sweeper per database: it holds an advisory
     \\lock on its connection, and idles (--once: exits 2) while another sweeper holds it.
     \\
-    \\  --once     one pass, then exit (a controlled run: check, sweep, check)
+    \\  --once     one pass, then exit (a controlled run: check, sweep, check); exits 1 if a
+    \\             table could not be swept, 2 if another sweeper holds the lock
     \\  --help     this text
     \\  --version  print the version and exit
     \\
@@ -474,6 +475,7 @@ pub fn main(init: std.process.Init) !void {
     var hour_passes: u64 = 0;
     var hour_reaped: u64 = 0;
     var hour_unpublished: u64 = 0;
+    var hour_failed: u64 = 0;
     var hour_start_ms = utils.getMilliTimestamp();
     while (!stop.load(.acquire)) {
         if (c.PQstatus(pg_conn) == c.CONNECTION_BAD) {
@@ -571,6 +573,10 @@ pub fn main(init: std.process.Init) !void {
         const aa = arena.allocator();
 
         var reaped_this_pass: u64 = 0;
+        // A table whose DELETE fails (a trigger refusing it, a lock timeout) keeps its tombstones; the
+        // pass goes on with the others. Counted, so the summary and `--once`'s exit say so: only the
+        // error line did, and the pass reported the table as swept and exited 0.
+        var failed_this_pass: u64 = 0;
 
         // ── 1. Advance the floor, BEFORE anything is reaped ─────────────────────────
         //
@@ -640,6 +646,7 @@ pub fn main(init: std.process.Init) !void {
 
             if (c.PQresultStatus(res) != c.PGRES_COMMAND_OK) {
                 log.err("GC failed for table {s}: {s}", .{ sw.table, c.PQerrorMessage(pg_conn) });
+                failed_this_pass += 1;
             } else {
                 // Batches until one comes back short. Each is its own statement and its
                 // own transaction, so a family of a million tombstones is a thousand
@@ -651,6 +658,7 @@ pub fn main(init: std.process.Init) !void {
                     res = c.PQexecPrepared(pg_conn, stmt_name.ptr, 2, &param_vals[0], null, null, 0);
                     if (c.PQresultStatus(res) != c.PGRES_COMMAND_OK) {
                         log.err("GC failed for table {s} after {d} batch(es): {s}", .{ sw.table, batches, c.PQerrorMessage(pg_conn) });
+                        failed_this_pass += 1;
                         break;
                     }
                     reaped_table += std.fmt.parseInt(u64, std.mem.span(c.PQcmdTuples(res)), 10) catch 0;
@@ -694,31 +702,38 @@ pub fn main(init: std.process.Init) !void {
         passes += 1;
         hour_passes += 1;
         hour_reaped += reaped_this_pass;
+        hour_failed += failed_this_pass;
         if (!published) hour_unpublished += 1;
-        log.debug("pass {d}: {d} table(s), {d} tombstone(s) reaped, watermark {s}", .{
-            passes, sweeps.items.len, reaped_this_pass, if (dry_run) "left alone (dry run)" else if (published) "advanced" else "NOT advanced",
+        log.debug("pass {d}: {d} table(s), {d} failed, {d} tombstone(s) reaped, watermark {s}", .{
+            passes, sweeps.items.len, failed_this_pass, reaped_this_pass, if (dry_run) "left alone (dry run)" else if (published) "advanced" else "NOT advanced",
         });
         const now_ms = utils.getMilliTimestamp();
         if (passes == 1) {
-            log.info("first pass done: {d} table(s) swept, {d} tombstone(s) reaped, watermark {s}; next every {d} s, summed up hourly", .{
-                sweeps.items.len, reaped_this_pass, if (dry_run) "left alone (dry run)" else if (published) "advanced" else "NOT advanced", interval_ms / 1000,
+            log.info("first pass done: {d} table(s) swept ({d} failed), {d} tombstone(s) reaped, watermark {s}; next every {d} s, summed up hourly", .{
+                sweeps.items.len, failed_this_pass, reaped_this_pass, if (dry_run) "left alone (dry run)" else if (published) "advanced" else "NOT advanced", interval_ms / 1000,
             });
             hour_passes = 0;
             hour_reaped = 0;
             hour_unpublished = 0;
+            hour_failed = 0;
             hour_start_ms = now_ms;
         } else if (now_ms - hour_start_ms >= 3_600_000) {
-            log.info("last hour: {d} pass(es) over {d} table(s), {d} tombstone(s) reaped, watermark published {d} time(s){s}", .{
-                hour_passes, sweeps.items.len, hour_reaped, hour_passes - hour_unpublished,
+            log.info("last hour: {d} pass(es) over {d} table(s), {d} failed table sweep(s), {d} tombstone(s) reaped, watermark published {d} time(s){s}", .{
+                hour_passes, sweeps.items.len, hour_failed, hour_reaped, hour_passes - hour_unpublished,
                 if (hour_unpublished > 0) " — some passes could not publish it (see the warnings)" else "",
             });
             hour_passes = 0;
             hour_reaped = 0;
             hour_unpublished = 0;
+            hour_failed = 0;
             hour_start_ms = now_ms;
         }
 
         if (once) {
+            if (failed_this_pass > 0) {
+                log.err("one pass done, {d} table(s) could not be swept (see the errors above): exiting 1 (--once)", .{failed_this_pass});
+                std.process.exit(1);
+            }
             log.info("one pass done, exiting (--once)", .{});
             return;
         }
