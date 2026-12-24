@@ -33,6 +33,9 @@ Usage:
         python scripts/scenarios/crosstenant.py [victim_tenant]
 
 Defaults to probing `globex` as the principal NATS_CREDS / ZB_PRINCIPAL names.
+
+A shared stack keeps the grants it was minted with. `crosstenant_acks.py` runs this file on a
+private stack whose client grant is the one the current `bridge --init-nats` generates.
 """
 
 import asyncio
