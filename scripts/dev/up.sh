@@ -20,7 +20,7 @@ docker info >/dev/null 2>&1 || { echo "[dev] the Docker daemon is not reachable"
 
 # The bootstrap container writes as root and hands the files back to this user.
 export ZB_DEV_UID="$(id -u)" ZB_DEV_GID="$(id -g)"
-mkdir -p "$HERE/state" "$ROOT/scripts/native/creds"
+mkdir -p "$HERE/state"
 
 # S3 for archive, readings_roles and the S3 case of readings_fetch: SeaweedFS, on by default, ZB_DEV_S3=0 leaves it out.
 # Its one identity is generated here, once, into the file the scenarios read through S3_KEYS (SeaweedFS's own identity format).
@@ -95,7 +95,7 @@ fi
 
 cat <<EOF
 
-[dev] up. PostgreSQL 127.0.0.1:5432, NATS 127.0.0.1:4222 (operator mode), credentials in scripts/native/creds/.
+[dev] up. PostgreSQL 127.0.0.1:5432, NATS 127.0.0.1:4222 (operator mode), credentials in scripts/dev/state/creds/.
 The database is EMPTY: the scenarios' fixture tables and the principals' tenants do not exist yet. Next, from the
 repository root, in this order (scripts/dev/README.md has the same list with the reasons):
 
@@ -108,6 +108,7 @@ repository root, in this order (scripts/dev/README.md has the same list with the
      set -a && . ./.env.bridge && set +a && export BRIDGE_CDC_PUBLICATION=$BRIDGE_CDC_PUBLICATION
      export NATS_URL=nats://127.0.0.1:4222      # after the line above: this NATS has no TLS (tls:// gives TlsRecordOverflow)
      export ZB_PG_CTL="\$PWD/scripts/dev/pg_ctl" ZB_NATS_CONTAINER=zb-dev-nats   # the outage scenarios restart the containers
+     export NATS_CREDS="\$PWD/scripts/dev/state/creds/bridge.creds"            # this stack's creds, not the native ones
 
 5. REQUIRED - the baseline tables, catalogue rows and tenant mappings (exit 0, no line starting with a cross):
      scripts/reprovision.py; echo "exit \$?"

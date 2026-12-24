@@ -36,7 +36,7 @@ import time
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 PY = sys.executable
-CREDS = ROOT / "scripts" / "native" / "creds"
+from zb import CREDS_DIR as CREDS   # the creds of the stack this runs on (zb.JWT_STATE)
 
 # name → (role, note). role: "client" connects as NATS_CREDS's principal (omar unless
 # set); "bridge" connects with bridge.creds; "none" needs no NATS at all.

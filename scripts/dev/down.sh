@@ -6,8 +6,8 @@
 #   scripts/dev/down.sh --clean    # also remove the volumes, the minted keys and the credentials
 #
 # --clean is destructive and deliberately not the default: it deletes the database and the
-# JetStream data, and scripts/dev/state/ with the nsc keys that sign every credential (the
-# .creds files in scripts/native/creds/ cannot be reproduced without them, so they go too).
+# JetStream data, and scripts/dev/state/ with the nsc keys that sign every credential and the
+# .creds files they signed (state/creds/). The native stack's creds are not touched.
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,8 +15,8 @@ ROOT="$(cd "$HERE/../.." && pwd)"
 
 if [ "${1:-}" = "--clean" ]; then
   docker compose -f "$HERE/compose.yml" --profile s3 down -v --remove-orphans
-  echo "[dev] removing scripts/dev/state/ and scripts/native/creds/ — the next up.sh mints new ones"
-  rm -rf "$HERE/state" "$ROOT/scripts/native/creds"
+  echo "[dev] removing scripts/dev/state/ — the next up.sh mints new keys and credentials"
+  rm -rf "$HERE/state"
 else
   docker compose -f "$HERE/compose.yml" --profile s3 down --remove-orphans
 fi

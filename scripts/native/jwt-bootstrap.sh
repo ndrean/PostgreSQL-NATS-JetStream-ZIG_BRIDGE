@@ -14,8 +14,10 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 # Keys, JWTs and the resolver fragment live in STATE: scripts/native by default, or wherever
-# ZB_STATE_DIR points (scripts/dev/compose.yml keeps them out of the tracked files). The creds
-# stay in scripts/native/creds, which is where the scenarios read them.
+# ZB_STATE_DIR points (scripts/dev/compose.yml keeps them out of the tracked files). The creds go
+# to STATE/creds beside the store that signed them (scripts/native/creds for the native stack): two
+# stacks sharing one folder meant the last bootstrap's operator won, and the other stack's server
+# refused every credential. The scenarios pick the folder of the stack they run on (zb.CREDS_DIR).
 STATE="${ZB_STATE_DIR:-$ROOT/scripts/native}"
 export NSC_HOME="$STATE/nsc-store"                        # keys + JWTs live here
 export XDG_DATA_HOME="$NSC_HOME/data"
@@ -24,7 +26,7 @@ export XDG_CONFIG_HOME="$NSC_HOME/config"
 # compose bootstrap the keys then stayed inside the container, never reached $STATE, and the scenarios that sign
 # with them (jwt_expiry, revoke_midseed) found nothing. Pinned to the place nsc picks by itself under XDG_DATA_HOME.
 export NKEYS_PATH="$XDG_DATA_HOME/nats/nsc/keys"
-CREDS="$ROOT/scripts/native/creds"
+CREDS="$STATE/creds"
 mkdir -p "$CREDS"
 
 # nsc 2.16 makes post-quantum (ML-DSA) keys by default, which nats-server 2.15 cannot verify, and its key ids no

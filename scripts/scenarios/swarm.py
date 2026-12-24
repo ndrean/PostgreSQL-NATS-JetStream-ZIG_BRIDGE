@@ -110,7 +110,7 @@ def main():
     psql("DELETE FROM zebridge_generations WHERE tbl IN ('sw_orders','sw_clients','sw_suppliers')")
     for t in ("sw_orders", "sw_clients", "sw_suppliers"):
         subprocess.run(["nats", "--server", "nats://127.0.0.1:4222",
-                        "--creds", str(ROOT / "scripts" / "native" / "creds" / "bridge.creds"),
+                        "--creds", zb.creds_for("bridge"),
                         "kv", "purge", "generations", f"_default.{t}", "-f"], capture_output=True)
 
     # ── the FK web (§10cq): sw_suppliers (COMPOSITE pk country+name) ← sw_orders
@@ -222,7 +222,7 @@ def main():
         deadline = time.monotonic() + 240
         while time.monotonic() < deadline:
             r = subprocess.run(["nats", "--server", "nats://127.0.0.1:4222",
-                                "--creds", str(ROOT / "scripts" / "native" / "creds" / "bridge.creds"),
+                                "--creds", zb.creds_for("bridge"),
                                 "kv", "get", "generations", "_default.sw_orders", "--raw"],
                                capture_output=True, text=True)
             if r.returncode == 0 and r.stdout.strip().startswith("{"):
@@ -407,7 +407,7 @@ def main():
         for t in ("sw_orders", "sw_clients", "sw_suppliers"):
             for bucket, key in (("schemas", t), ("generations", f"_default.{t}")):
                 subprocess.run(["nats", "--server", "nats://127.0.0.1:4222",
-                                "--creds", str(ROOT / "scripts" / "native" / "creds" / "bridge.creds"),
+                                "--creds", zb.creds_for("bridge"),
                                 "kv", "purge", bucket, key, "-f"],
                                capture_output=True)
         if not failed:

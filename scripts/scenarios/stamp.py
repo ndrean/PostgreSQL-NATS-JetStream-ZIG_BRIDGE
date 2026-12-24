@@ -251,10 +251,10 @@ async def main():
         br.wait_for_log("drop prune for 'zb_stamp'", timeout=30)
     for bucket, key in (("schemas", "zb_stamp"), ("generations", "_default.zb_stamp")):
         subprocess.run(["nats", "--server", "nats://127.0.0.1:4222",
-                        "--creds", str(zb.ROOT / "scripts" / "native" / "creds" / "bridge.creds"),
+                        "--creds", zb.creds_for("bridge"),
                         "kv", "purge", bucket, key, "-f"], capture_output=True)
     subprocess.run(["nats", "--server", "nats://127.0.0.1:4222",
-                    "--creds", str(zb.ROOT / "scripts" / "native" / "creds" / "bridge.creds"),
+                    "--creds", zb.creds_for("bridge"),
                     "stream", "purge", "MUTATIONS", "-f"], capture_output=True)
     print("\nPASS" if not failed else f"\nFAIL ({failed})")
     return failed

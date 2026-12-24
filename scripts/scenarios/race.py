@@ -55,7 +55,7 @@ N_WRITERS = 24
 TABLE = "counter_public"
 # The writers' identity: the creds file names the principal, and the subject must carry
 # the same name or NATS refuses the publish (a refusal that surfaces as a timeout).
-ADVERSARY_CREDS = os.environ.get("ADVERSARY_CREDS", "scripts/native/creds/omar.creds")
+ADVERSARY_CREDS = os.environ.get("ADVERSARY_CREDS") or zb.creds_for("omar")
 ADVERSARY = pathlib.Path(ADVERSARY_CREDS).stem
 SUBJECT = zb.subject(zb.TOPOLOGY["subjects"]["mutations_prefix"], ADVERSARY, TABLE, "update")
 

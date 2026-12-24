@@ -21,8 +21,18 @@ PGBIN="/opt/homebrew/opt/postgresql@18/bin"
 PGDATA="$ROOT/postgres-data"
 PGPORT="${NATIVE_PG_PORT:-5432}"
 NATSDATA="$ROOT/nats-data"
-NATSCONF="$ROOT/scripts/native/nats-server.conf"
-NATS_LOG="$ROOT/scripts/native/nats-server.log"
+# NATS is the operator-mode server, as on a hub: nats-server-jwt.conf (TLS, the leaf listener, MQTT),
+# whose credentials scripts/native/jwt-bootstrap.sh mints from scripts/native/nsc-store into
+# scripts/native/creds. ZB_NATS_PLAIN=1 starts the older plain config instead (one nkey user, its
+# streams created below), the one the earlier speed measurements ran on.
+NATS_PLAIN="${ZB_NATS_PLAIN:-0}"
+if [ "$NATS_PLAIN" = "1" ]; then
+  NATSCONF="$ROOT/scripts/native/nats-server.conf"
+  NATS_LOG="$ROOT/scripts/native/nats-server.log"
+else
+  NATSCONF="$ROOT/scripts/native/nats-server-jwt.conf"
+  NATS_LOG="$ROOT/scripts/native/nats-server-jwt.log"
+fi
 PG_LOG="$ROOT/scripts/native/postgres.log"
 
 # ─── PostgreSQL ───────────────────────────────────────────────────────────────
@@ -124,19 +134,52 @@ mkdir -p "$NATSDATA"
 # A second nats-server would fail to bind and its PID would overwrite the pid file of the
 # live one, which down.sh could then no longer stop.
 NATS_PIDFILE="$ROOT/scripts/native/nats-server.pid"
-if [ -f "$NATS_PIDFILE" ] && kill -0 "$(cat "$NATS_PIDFILE")" 2>/dev/null; then
+NATS_RUNNING=0
+if [ -f "$NATS_PIDFILE" ] && kill -0 "$(cat "$NATS_PIDFILE")" 2>/dev/null; then NATS_RUNNING=1; fi
+
+# The creds must come from this stack's store. Minting them again on every start would add a
+# signing key to the account each time (the account JWT grows), so the bootstrap runs only when
+# bridge.creds is missing or was signed for another account.
+creds_from_this_store() {
+  python3 - "$ROOT/scripts/native" <<'PY'
+import base64, json, pathlib, re, sys
+state = pathlib.Path(sys.argv[1])
+account = state / "nsc-store/data/nats/nsc/stores/ZeBridgeOp/accounts/ZEBRIDGE/ZEBRIDGE.jwt"
+creds = state / "creds/bridge.creds"
+if not account.exists() or not creds.exists():
+    sys.exit(1)
+def claims(jwt):
+    body = jwt.split(".")[1]
+    return json.loads(base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)))
+user = claims(re.search(r"ey[\w-]+\.[\w-]+\.[\w-]+", creds.read_text()).group(0))
+sys.exit(0 if user.get("nats", {}).get("issuer_account", user["iss"]) == claims(account.read_text().strip())["sub"] else 1)
+PY
+}
+if [ "$NATS_PLAIN" != "1" ] && ! creds_from_this_store; then
+  echo "[native] minting the credentials from scripts/native/nsc-store (log: scripts/native/jwt-bootstrap.log)"
+  bash "$ROOT/scripts/native/jwt-bootstrap.sh" > "$ROOT/scripts/native/jwt-bootstrap.log" 2>&1 \
+    || { echo "[native] the credential bootstrap failed — tail of scripts/native/jwt-bootstrap.log:" >&2; tail -15 "$ROOT/scripts/native/jwt-bootstrap.log" >&2; exit 1; }
+  # It refreshed the account JWT in nats-server-jwt.conf: a running server reads it again on a reload.
+  if [ "$NATS_RUNNING" = "1" ]; then kill -HUP "$(cat "$NATS_PIDFILE")"; fi
+fi
+
+if [ "$NATS_RUNNING" = "1" ]; then
   echo "[native] nats-server already running (pid $(cat "$NATS_PIDFILE"))"
 else
-  echo "[native] starting nats-server on :4222"
-  nohup nats-server -js -c "$NATSCONF" > "$NATS_LOG" 2>&1 &
-  echo $! > "$NATS_PIDFILE"
+  echo "[native] starting nats-server on :4222 ($(basename "$NATSCONF"))"
+  # From the repository root: the conf's TLS certificate paths are relative to it.
+  # `;`, not `&&`: with `cd … && nohup … &` the whole list goes to the background and $! is that subshell, not the server.
+  (cd "$ROOT" || exit 1; nohup nats-server -js -c "$NATSCONF" > "$NATS_LOG" 2>&1 < /dev/null & echo $! > "$NATS_PIDFILE")
 fi
 for _ in $(seq 1 30); do
   curl -s -o /dev/null localhost:8222/varz && break
   sleep 0.5
 done
+# GET /enroll signs device JWTs with the env file's ZB_SIGNING_SEED: it must be one of this store's client keys.
+if [ "$NATS_PLAIN" != "1" ]; then ZB_STATE_DIR="$ROOT/scripts/native" python3 "$ROOT/scripts/dev/enroll_key.py"; fi
 
-if [ "$FRESH_NATS" = "1" ]; then
+# The operator-mode server needs none of this: the bridge creates and reconciles its streams and buckets at boot.
+if [ "$NATS_PLAIN" = "1" ] && [ "$FRESH_NATS" = "1" ]; then
   echo "[native] creating streams + KV buckets from grammar.json"
   set -a
   # shellcheck disable=SC1091
@@ -215,8 +258,8 @@ cat <<EOF
 [native] up. Point the bridge at:
   DATABASE_READER_URL="postgres://bridge_reader:bridge_password_changeme@127.0.0.1:${PGPORT}/postgres"
   DATABASE_WRITER_URL="postgres://bridge_writer:writer_password_changeme@127.0.0.1:${PGPORT}/postgres"
-  NATS_URL="nats://127.0.0.1:4222"
-  NATS_BRIDGE_NKEY_SEED=<from .env.admin>
+  NATS_URL="tls://127.0.0.1:4222" (nats:// works too: the server allows both)
+  NATS_CREDS=scripts/native/creds/bridge.creds   (ZB_NATS_PLAIN=1: NATS_BRIDGE_NKEY_SEED from .env.admin instead)
   ZB_PSQL="$PGBIN/psql -h 127.0.0.1 -p ${PGPORT} -U postgres"
 
 Tear down: scripts/native/down.sh (add --clean to also wipe postgres-data/ and nats-data/)
