@@ -67,6 +67,11 @@ echo "service signing key: $SK_SERVICE"
 # replies, no consumer state, the same exact-key form as `$KV.tenants`. A consumer
 # on VERDICTS is NOT granted: MSG.NEXT cannot be scoped below the stream, so one
 # principal could pull another's verdicts by guessing a consumer name.
+#
+# `$JS.ACK.<stream>.>` (and `$JS.ACK.*.*.<stream>.>`, the domain form), one pair per stream the key may
+# consume, never `$JS.ACK.>`: a publish to ANY consumer's ack subject acks or terminates its message, and
+# `+NXT` delivers its next messages to the sender's reply — the bridge's MUTATIONS worker included
+# (`bridge --init-nats` grants the same, `ackOn` in src/nats_init.zig; crosstenant.py probe E).
 SK_CLIENT=$(nsc edit account ZEBRIDGE --sk generate 2>&1 | grep -o 'A[A-Z0-9]\{55\}' | tail -1)
 # §10hq: the answer bucket of a tenant — an answer too large for one message.  (a comment cannot sit inside the continued command below)
 nsc edit signing-key --account ZEBRIDGE --sk "$SK_CLIENT" --role client \
@@ -124,7 +129,20 @@ nsc edit signing-key --account ZEBRIDGE --sk "$SK_CLIENT" --role client \
     --allow-pub "\$JS.API.CONSUMER.INFO.OBJ_res-_default.>" \
     --allow-pub "\$JS.API.CONSUMER.MSG.NEXT.OBJ_res-{{tag(tenant)}}.>" \
     --allow-pub "\$JS.API.CONSUMER.MSG.NEXT.OBJ_res-_default.>" \
-    --allow-pub "\$JS.ACK.>" \
+    --allow-pub "\$JS.ACK.CDC_{{tag(tenant)}}.>" \
+    --allow-pub "\$JS.ACK.*.*.CDC_{{tag(tenant)}}.>" \
+    --allow-pub "\$JS.ACK.CDC_PUBLIC.>" \
+    --allow-pub "\$JS.ACK.*.*.CDC_PUBLIC.>" \
+    --allow-pub "\$JS.ACK.KV_schemas.>" \
+    --allow-pub "\$JS.ACK.*.*.KV_schemas.>" \
+    --allow-pub "\$JS.ACK.OBJ_gen-{{tag(tenant)}}.>" \
+    --allow-pub "\$JS.ACK.*.*.OBJ_gen-{{tag(tenant)}}.>" \
+    --allow-pub "\$JS.ACK.OBJ_gen-_default.>" \
+    --allow-pub "\$JS.ACK.*.*.OBJ_gen-_default.>" \
+    --allow-pub "\$JS.ACK.OBJ_res-{{tag(tenant)}}.>" \
+    --allow-pub "\$JS.ACK.*.*.OBJ_res-{{tag(tenant)}}.>" \
+    --allow-pub "\$JS.ACK.OBJ_res-_default.>" \
+    --allow-pub "\$JS.ACK.*.*.OBJ_res-_default.>" \
     --allow-pub "\$JS.API.DIRECT.GET.VERDICTS.mutation_ack.{{name()}}.>" \
     --allow-pub "query.{{tag(tenant)}}.>" \
     --allow-pub "query._default.>" \
@@ -198,7 +216,20 @@ nsc edit signing-key --account ZEBRIDGE --sk "$SK_RESPONDER" --role responder \
     --allow-pub "\$JS.API.STREAM.CREATE.OBJ_res-_default" \
     --allow-pub "\$O.res-{{tag(tenant)}}.>" \
     --allow-pub "\$O.res-_default.>" \
-    --allow-pub "\$JS.ACK.>" \
+    --allow-pub "\$JS.ACK.CDC_{{tag(tenant)}}.>" \
+    --allow-pub "\$JS.ACK.*.*.CDC_{{tag(tenant)}}.>" \
+    --allow-pub "\$JS.ACK.CDC_PUBLIC.>" \
+    --allow-pub "\$JS.ACK.*.*.CDC_PUBLIC.>" \
+    --allow-pub "\$JS.ACK.KV_schemas.>" \
+    --allow-pub "\$JS.ACK.*.*.KV_schemas.>" \
+    --allow-pub "\$JS.ACK.OBJ_gen-{{tag(tenant)}}.>" \
+    --allow-pub "\$JS.ACK.*.*.OBJ_gen-{{tag(tenant)}}.>" \
+    --allow-pub "\$JS.ACK.OBJ_gen-_default.>" \
+    --allow-pub "\$JS.ACK.*.*.OBJ_gen-_default.>" \
+    --allow-pub "\$JS.ACK.OBJ_res-{{tag(tenant)}}.>" \
+    --allow-pub "\$JS.ACK.*.*.OBJ_res-{{tag(tenant)}}.>" \
+    --allow-pub "\$JS.ACK.OBJ_res-_default.>" \
+    --allow-pub "\$JS.ACK.*.*.OBJ_res-_default.>" \
     --allow-pub "\$JS.API.DIRECT.GET.VERDICTS.mutation_ack.{{name()}}.>" \
     --allow-pub "_INBOX.>" \
     --allow-sub "query.{{tag(tenant)}}.>" \

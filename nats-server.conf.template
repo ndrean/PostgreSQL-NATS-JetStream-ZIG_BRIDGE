@@ -302,7 +302,13 @@ authorization {
           # above, `nats kv get` never attempted a consumer fallback — one Publish
           # Violation on the exact subject, then the client's own request timeout. No
           # consumer grant is needed for a plain `kv.get()`.
-          "$JS.ACK.>"
+          # Acks of its own streams only: `$JS.ACK.>` would let it ack, terminate or (`+NXT`) read
+          # ANY consumer — the bridge's MUTATIONS worker included (crosstenant.py probe E).
+          "$JS.ACK.CDC_acme.>", "$JS.ACK.*.*.CDC_acme.>"
+          "$JS.ACK.CDC_PUBLIC.>", "$JS.ACK.*.*.CDC_PUBLIC.>"
+          "$JS.ACK.KV_schemas.>", "$JS.ACK.*.*.KV_schemas.>"
+          "$JS.ACK.OBJ_gen-acme.>", "$JS.ACK.*.*.OBJ_gen-acme.>"
+          "$JS.ACK.OBJ_gen-${OPEN_TENANT}.>", "$JS.ACK.*.*.OBJ_gen-${OPEN_TENANT}.>"
         ] }
         subscribe = { allow: $ALICE_READ }
     } }
@@ -404,7 +410,13 @@ authorization {
           # See alice's block above for why this is the exact key and not a wildcard,
           # and why STREAM.MSG.GET.KV_tenants / CONSUMER.*.KV_tenants are absent.
           "$JS.API.DIRECT.GET.KV_tenants.$KV.tenants.bob"
-          "$JS.ACK.>"
+          # Acks of its own streams only: `$JS.ACK.>` would let it ack, terminate or (`+NXT`) read
+          # ANY consumer — the bridge's MUTATIONS worker included (crosstenant.py probe E).
+          "$JS.ACK.CDC_globex.>", "$JS.ACK.*.*.CDC_globex.>"
+          "$JS.ACK.CDC_PUBLIC.>", "$JS.ACK.*.*.CDC_PUBLIC.>"
+          "$JS.ACK.KV_schemas.>", "$JS.ACK.*.*.KV_schemas.>"
+          "$JS.ACK.OBJ_gen-globex.>", "$JS.ACK.*.*.OBJ_gen-globex.>"
+          "$JS.ACK.OBJ_gen-${OPEN_TENANT}.>", "$JS.ACK.*.*.OBJ_gen-${OPEN_TENANT}.>"
         ] }
         subscribe = { allow: $BOB_READ }
     } }
@@ -466,7 +478,11 @@ authorization {
           # key-not-found `resolveTenant()` already treats as a normal, expected
           # outcome for a public-only principal.
           "$JS.API.DIRECT.GET.KV_tenants.$KV.tenants.john"
-          "$JS.ACK.>"
+          # Acks of its own streams only: `$JS.ACK.>` would let it ack, terminate or (`+NXT`) read
+          # ANY consumer — the bridge's MUTATIONS worker included (crosstenant.py probe E).
+          "$JS.ACK.CDC_PUBLIC.>", "$JS.ACK.*.*.CDC_PUBLIC.>"
+          "$JS.ACK.KV_schemas.>", "$JS.ACK.*.*.KV_schemas.>"
+          "$JS.ACK.OBJ_gen-${OPEN_TENANT}.>", "$JS.ACK.*.*.OBJ_gen-${OPEN_TENANT}.>"
         ] }
         subscribe = { allow: $JOHN_READ }
     } }
@@ -526,7 +542,13 @@ authorization {
 
           # See alice's block above for why this is the exact key and not a wildcard.
           "$JS.API.DIRECT.GET.KV_tenants.$KV.tenants.mary"
-          "$JS.ACK.>"
+          # Acks of its own streams only: `$JS.ACK.>` would let it ack, terminate or (`+NXT`) read
+          # ANY consumer — the bridge's MUTATIONS worker included (crosstenant.py probe E).
+          "$JS.ACK.CDC_globex.>", "$JS.ACK.*.*.CDC_globex.>"
+          "$JS.ACK.CDC_PUBLIC.>", "$JS.ACK.*.*.CDC_PUBLIC.>"
+          "$JS.ACK.KV_schemas.>", "$JS.ACK.*.*.KV_schemas.>"
+          "$JS.ACK.OBJ_gen-globex.>", "$JS.ACK.*.*.OBJ_gen-globex.>"
+          "$JS.ACK.OBJ_gen-${OPEN_TENANT}.>", "$JS.ACK.*.*.OBJ_gen-${OPEN_TENANT}.>"
         ] }
         subscribe = { allow: $MARY_READ }
     } }
@@ -580,7 +602,13 @@ authorization {
 
           # See alice's block above for why this is the exact key and not a wildcard.
           "$JS.API.DIRECT.GET.KV_tenants.$KV.tenants.nina"
-          "$JS.ACK.>"
+          # Acks of its own streams only: `$JS.ACK.>` would let it ack, terminate or (`+NXT`) read
+          # ANY consumer — the bridge's MUTATIONS worker included (crosstenant.py probe E).
+          "$JS.ACK.CDC_globex.>", "$JS.ACK.*.*.CDC_globex.>"
+          "$JS.ACK.CDC_PUBLIC.>", "$JS.ACK.*.*.CDC_PUBLIC.>"
+          "$JS.ACK.KV_schemas.>", "$JS.ACK.*.*.KV_schemas.>"
+          "$JS.ACK.OBJ_gen-globex.>", "$JS.ACK.*.*.OBJ_gen-globex.>"
+          "$JS.ACK.OBJ_gen-${OPEN_TENANT}.>", "$JS.ACK.*.*.OBJ_gen-${OPEN_TENANT}.>"
         ] }
         subscribe = { allow: $NINA_READ }
     } }
