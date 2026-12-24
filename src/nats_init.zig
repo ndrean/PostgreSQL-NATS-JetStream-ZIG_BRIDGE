@@ -143,8 +143,39 @@ test "roleAllows names the API under the domain's prefix, or the plain one" {
     try std.testing.expect(std.mem.find(u8, hub.pub_json, "\"$JS.hub.API.INFO\"") != null);
     // roleAllows renders ONE prefix; roleAllowsFor adds the plain one beside a domain.
     try std.testing.expect(std.mem.find(u8, hub.pub_json, "$JS.API.") == null);
-    // The ack subjects carry the domain too, and `$JS.ACK.>` still covers them.
-    try std.testing.expect(std.mem.find(u8, hub.pub_json, "\"$JS.ACK.>\"") != null);
+    // The ack subjects carry the domain too: both forms, of the role's own streams.
+    try std.testing.expect(has(hub.pub_json, "$JS.ACK.*.*.CDC_{{tag(tenant)}}.>"));
+    try std.testing.expect(has(hub.pub_json, "$JS.ACK.CDC_{{tag(tenant)}}.>"));
+}
+
+test "acks: a role acks only on streams it consumes, never another consumer's" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const owned = try topology_mod.loadEmbedded(aa);
+    const mut = owned.topology.stream_mutations;
+    var bridge_plain: [128]u8 = undefined;
+    var bridge_domain: [128]u8 = undefined;
+    const plain = try std.fmt.bufPrint(&bridge_plain, "$JS.ACK.{s}.bridge_mutations_worker.1.7.7.0.0", .{mut});
+    const domain = try std.fmt.bufPrint(&bridge_domain, "$JS.ACK.hub.ABC.{s}.bridge_mutations_worker.1.7.7.0.0.x", .{mut});
+    inline for (.{ Role.client, Role.responder, Role.archiver }) |role| {
+        for ([_]?[]const u8{ null, "hub" }) |dom| {
+            const g = try roleAllowsFor(aa, &owned.topology, role, dom);
+            try std.testing.expect(!has(g.pub_json, "$JS.ACK.>"));
+            try std.testing.expect(!allowedBy(g.pub_json, plain));
+            try std.testing.expect(!allowedBy(g.pub_json, domain));
+            try std.testing.expect(!allowedBy(g.pub_json, "$JS.ACK.CDC_other.zbz1.1.7.7.0.0"));
+        }
+    }
+    // What each still needs: its own consumers' acks, plain and under a domain.
+    const cl = try roleAllowsFor(aa, &owned.topology, .client, "hub");
+    try std.testing.expect(allowedBy(cl.pub_json, "$JS.ACK.CDC_{{tag(tenant)}}.zbz1.1.7.7.0.0"));
+    try std.testing.expect(allowedBy(cl.pub_json, "$JS.ACK.hub.ABC.OBJ_gen-{{tag(tenant)}}.zbz1.1.7.7.0.0.x"));
+    try std.testing.expect(allowedBy(cl.pub_json, "$JS.ACK.CDC_PUBLIC.zbz1.1.7.7.0.0"));
+    try std.testing.expect(allowedBy(cl.pub_json, "$JS.ACK.OBJ_res-_default.zbz1.1.7.7.0.0"));
+    const ar = try roleAllowsFor(aa, &owned.topology, .archiver, null);
+    try std.testing.expect(allowedBy(ar.pub_json, "$JS.ACK.READINGS_{{tag(tenant)}}.c.1.7.7.0.0"));
+    try std.testing.expect(!allowedBy(ar.pub_json, "$JS.ACK.CDC_{{tag(tenant)}}.c.1.7.7.0.0"));
 }
 
 fn has(list: []const u8, item: []const u8) bool {
@@ -197,7 +228,8 @@ test "readings: an archiver reads its tenant's stream and writes its manifest, n
         "$JS.API.DIRECT.GET.KV_time_manifests.$KV.time_manifests.{{tag(tenant)}}.>",
         "$KV.time_manifests.{{tag(tenant)}}.>",
         "$JS.hub.API.$KV.time_manifests.{{tag(tenant)}}.>",
-        "$JS.ACK.>",
+        "$JS.ACK.READINGS_{{tag(tenant)}}.>",
+        "$JS.ACK.*.*.READINGS_{{tag(tenant)}}.>",
         "$JS.FC.>",
     }) |want| if (!has(r.pub_json, want)) {
         std.debug.print("archiver lacks {s}\n", .{want});
@@ -372,7 +404,15 @@ fn roleAllows(
         try P.add(&pubs, a, "{s}{s}.OBJ_{s}{s}.>", .{ js_api, op, res_pre, open });
     }
 
-    try P.add(&pubs, a, "$JS.ACK.>", .{});
+    // Acks only on the streams this role may consume (`ackOn`): the CDC streams, the
+    // schemas KV, the seed objects and the answer buckets.
+    try ackOn(a, &pubs, "{s}{{{{tag(tenant)}}}}", .{cdc_pre});
+    try ackOn(a, &pubs, "{s}", .{cdc_pub});
+    try ackOn(a, &pubs, "KV_{s}", .{kv_schemas});
+    inline for (.{ obj_pre, res_pre }) |bucket| {
+        try ackOn(a, &pubs, "OBJ_{s}{{{{tag(tenant)}}}}", .{bucket});
+        try ackOn(a, &pubs, "OBJ_{s}{s}", .{ bucket, open });
+    }
     // Its own verdict marker, both roles: the revocation check at connect reads
     // `mutation_ack.<name>.revoked` (§10hl) — a responder is a principal too.
     try P.add(&pubs, a, "{s}DIRECT.GET.{s}.{s}.{{{{name()}}}}.>", .{ js_api, verdicts, subj_ack });
@@ -407,6 +447,8 @@ fn roleAllows(
             // keys (§10jr).
             try readingsRead(a, &pubs, topo, js_api, "{{tag(tenant)}}");
             try readingsRead(a, &pubs, topo, js_api, open);
+            try ackOn(a, &pubs, "{s}{{{{tag(tenant)}}}}", .{topo.readings_stream_prefix});
+            try ackOn(a, &pubs, "{s}{s}", .{ topo.readings_stream_prefix, open });
             try P.add(&pubs, a, "$JS.FC.>", .{});
         },
         .archiver, .sensor => unreachable,
@@ -427,6 +469,22 @@ fn roleAllows(
         .pub_json = try joinJson(a, pubs.items),
         .sub_json = try joinJson(a, subs.items),
     };
+}
+
+/// The ack subjects of ONE stream, in both forms the server uses:
+/// `$JS.ACK.<stream>.<consumer>.…` and `$JS.ACK.<domain>.<account>.<stream>.<consumer>.…`.
+///
+/// Never `$JS.ACK.>`. An ack subject needs no API grant and no right on the stream: a
+/// publish to it acks, naks or terminates the named consumer's message, and `+NXT`
+/// with a reply subject makes the server deliver that consumer's next messages to the
+/// reply. With the wide grant, an `acme` client read `globex` writes off the bridge's
+/// `bridge_mutations_worker` into its own inbox (measured on 2.15.4;
+/// `scripts/scenarios/crosstenant.py`, probe E). The domain form cannot match a plain
+/// subject: its stream token stands where a plain subject has the delivery count.
+fn ackOn(a: std.mem.Allocator, pubs: *std.ArrayList([]u8), comptime stream_fmt: []const u8, args: anytype) !void {
+    const stream = try std.fmt.allocPrint(a, stream_fmt, args);
+    try pubs.append(a, try std.fmt.allocPrint(a, "$JS.ACK.{s}.>", .{stream}));
+    try pubs.append(a, try std.fmt.allocPrint(a, "$JS.ACK.*.*.{s}.>", .{stream}));
 }
 
 /// Read one tenant's readings: its stream (`READINGS_<tenant>`, only that tenant's
@@ -456,7 +514,7 @@ fn readingsRoleAllows(a: std.mem.Allocator, topo: *const topology_mod.Topology, 
             // through `$JS.<domain>.API.$KV.` (as the client heartbeat, §10lk).
             const kv_put: []const u8 = if (std.mem.eql(u8, js_api, "$JS.API.")) "" else js_api;
             try pubs.append(a, try std.fmt.allocPrint(a, "{s}$KV.{s}.{{{{tag(tenant)}}}}.>", .{ kv_put, topo.kv_manifests }));
-            try pubs.append(a, try std.fmt.allocPrint(a, "$JS.ACK.>", .{}));
+            try ackOn(a, &pubs, "{s}{{{{tag(tenant)}}}}", .{topo.readings_stream_prefix});
             try pubs.append(a, try std.fmt.allocPrint(a, "$JS.FC.>", .{}));
             try subs.append(a, try std.fmt.allocPrint(a, "_INBOX.{{{{name()}}}}.>", .{}));
         },

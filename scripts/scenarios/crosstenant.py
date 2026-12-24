@@ -23,8 +23,9 @@ Measured before per-tenant streams: alice (tenant `acme`) was refused a core sub
 JetStream consumer, with the same credentials, in the same session.
 
 Exit code: only the probes that ARE supposed to be enforced today count — the
-per-tenant CDC stream (C), the per-tenant generation object store (D'), and core
-SUBSCRIBE (A). The JetStream-consumer-on-a-shared-stream probe (B) is the known
+per-tenant CDC stream (C), the per-tenant generation object store (D'), core
+SUBSCRIBE (A), and another consumer's ack subject (E: the bridge's MUTATIONS worker and the
+victim's CDC stream). The JetStream-consumer-on-a-shared-stream probe (B) is the known
 hole this file exists to record; it is printed loudly but does not fail the run.
 
 Usage:
@@ -214,6 +215,44 @@ async def main():
                 leak(f"CONSUMER.CREATE {victim_obj}", f"a consumer was created on another tenant's store ({len(msgs)} msg pulled)")
             except nats.errors.TimeoutError:
                 leak(f"CONSUMER.CREATE {victim_obj}", "consumer created, nothing to pull — the grant is still too wide")
+
+    # ── E. somebody else's ack subject ────────────────────────────────────────
+    #
+    # No API request at all: an ack is a plain publish to the reply subject a delivery
+    # carried, and the server acts on it for whichever consumer it names — `+ACK`/`+TERM`
+    # settle that consumer's message, `+NXT` with a reply delivers its NEXT messages to the
+    # reply. With `$JS.ACK.>` granted, an acme client pulled pending globex writes off the
+    # bridge's own MUTATIONS worker into its inbox (measured, nats-server 2.15.4: the
+    # sequence in the subject need not even be pending). Every tenant's writes pass there.
+    #
+    # Scored on the publish permission, as A is: on a live stack the bridge drains the worker
+    # within milliseconds, so "nothing arrived" says nothing. A Permissions Violation is the
+    # refusal; an accepted publish is the hole, and any message that does arrive is printed.
+    mutations = zb.TOPOLOGY["streams"]["mutations"]
+    for target in (f"$JS.ACK.{mutations}.bridge_mutations_worker.1.1.1.0.0",
+                   f"$JS.ACK.{victim_stream}.zbz-probe.1.1.1.0.0"):
+        async_errors.clear()
+        stolen = []
+        inbox = nc.new_inbox()
+
+        async def take(m):
+            stolen.append(m)
+        sub = await nc.subscribe(inbox, cb=take)
+        try:
+            await nc.publish(target, b"+NXT", reply=inbox)
+            await nc.flush(timeout=2)
+        except Exception:  # noqa: BLE001
+            pass
+        await asyncio.sleep(1)
+        await sub.unsubscribe()
+        if any("ermission" in e and "ublish" in e for e in async_errors):
+            blocked(f"PUB {target} +NXT", "Permissions Violation")
+        else:
+            got = "".join(f"\n  {m.subject}: {m.data[:60]!r}" for m in stolen)
+            leak(f"PUB {target} +NXT",
+                 "the server accepted a publish to another consumer's ack subject: this principal can\n"
+                 "ack, terminate or (`+NXT`) read that consumer's messages. Grant `$JS.ACK.<own stream>.>`\n"
+                 "only (`ackOn`, src/nats_init.zig)." + (f"\nDelivered to this principal:{got}" if stolen else ""))
 
     await nc.close()
 
