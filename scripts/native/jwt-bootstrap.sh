@@ -27,6 +27,18 @@ export NKEYS_PATH="$XDG_DATA_HOME/nats/nsc/keys"
 CREDS="$ROOT/scripts/native/creds"
 mkdir -p "$CREDS"
 
+# nsc 2.16 makes post-quantum (ML-DSA) keys by default, which nats-server 2.15 cannot verify, and its key ids no
+# longer match the 56-character grep below: the account edit then failed with "a signing key is required".
+# Ed25519 for every key nsc makes here, asked for only where nsc knows the flag (nats-box's older nsc does not).
+ALG=()
+if command nsc add operator --help 2>&1 | grep -q -- '--alg'; then ALG=(--alg ed25519); fi
+nsc() {
+  case "$1 ${2:-}" in
+    "add operator"|"add account"|"add user"|"edit account") command nsc "$@" "${ALG[@]}" ;;
+    *) command nsc "$@" ;;
+  esac
+}
+
 nsc add operator --name ZeBridgeOp --sys 2>/dev/null || echo "operator exists"
 nsc add account ZEBRIDGE 2>/dev/null || echo "account exists"
 
