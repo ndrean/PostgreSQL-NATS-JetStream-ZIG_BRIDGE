@@ -43,6 +43,7 @@ const refused_tables = @import("refused_tables.zig");
 const drops_mod = @import("drops.zig");
 const ident_limits = @import("limits.zig");
 const rls_guard = @import("rls_guard.zig");
+const writer_rls = @import("writer_rls.zig");
 const writable_tables = @import("writable_tables.zig");
 const type_registry = @import("type_registry.zig");
 const topology_mod = @import("topology.zig");
@@ -505,6 +506,13 @@ fn runDiagnose(
         log.err("🔴 preflight could not run: {}", .{err});
     };
     findings += refused.count();
+
+    // ── 2b. the writer role is bound by row-level security (writer_rls.zig) ─────
+    // The boot refuses to start on any of these; here they are counted, from the
+    // reader's connection, by the writer role's name.
+    if (writer_role) |role| {
+        if (core_ok) findings += writer_rls.check(conn, role) catch 1;
+    } else log.info("ⓘ  no DATABASE_WRITER_URL: the writer role's row-level security is not checked", .{});
 
     // ── 3. does the stored data fit THIS buffer? ────────────────────────────────
     if (core_ok) {
@@ -1724,6 +1732,10 @@ pub fn main(init: std.process.Init) !void {
             };
             defer c.PQfinish(rconn);
             receipts.bootCheck(rconn) catch |err| return err;
+            // The tenant policies are the only thing between one tenant's writes and
+            // another's rows, and they bind this role only if it is not a superuser, has
+            // no BYPASSRLS and owns no tenant-scoped table it writes (writer_rls.zig).
+            writer_rls.bootCheck(rconn) catch |err| return err;
         }
         log.info("Starting {d} mutation listener lane(s) (role: {s})...", .{ ingress_lanes, wc.role });
         for (0..ingress_lanes) |lane_i| {
@@ -3303,6 +3315,7 @@ test {
     _ = @import("rate_limit.zig");
     _ = @import("refused_tables.zig");
     _ = @import("rls_guard.zig");
+    _ = @import("writer_rls.zig");
     _ = @import("schema_mapper.zig");
     _ = @import("spsc_queue.zig");
     _ = @import("topology.zig");
