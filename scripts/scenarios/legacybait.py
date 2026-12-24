@@ -204,7 +204,9 @@ def main_sync():
             # BEFORE it even publishes its boot schemas (measured: the FATAL row-size lines
             # land ahead of the first "Published KV schema"). A repair cannot be judged by
             # "does it ever suspend again" — only by whether it RECOVERS.
-            if "SUSPENDING 'test_types'" in cbr.text():
+            # The replay may also land after the boot schema (on Compose it does): wait for it,
+            # because the 30 s cooldown starts at that suspension, not at boot.
+            if cbr.wait_for_log("SUSPENDING 'test_types'", timeout=15):
                 print("  ⓘ  the backlog replayed the historical wide event and re-suspended once — "
                       "expected: the row is gone, the WAL record of it is not")
 
