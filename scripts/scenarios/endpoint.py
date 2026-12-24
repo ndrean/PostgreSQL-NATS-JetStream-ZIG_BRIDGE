@@ -24,7 +24,9 @@ import zb
 
 async def main():
     log = "/tmp/zb_endpoint.log"
-    bogus = os.environ.get("ZB_BOGUS_HOST", "nats-server")
+    # `.invalid` never resolves (RFC 6761), and no log line says it: `nats-server`, the old default, matched the
+    # bridge's own CONFIRM_HOLD_MS line ("nats-server sync_interval must be shorter").
+    bogus = os.environ.get("ZB_BOGUS_HOST", "zb-bogus-nats-host.invalid")
 
     if not os.environ.get("DATABASE_WRITER_URL"):
         sys.exit(

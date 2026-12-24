@@ -126,8 +126,12 @@ async def run(tmp):
             body = zb.decode(message.data)
             for event in body if isinstance(body, list) else [body]:
                 replayed.append((event["table"], event["operation"].upper(), event["data"]["id"]))
-        check(f"the ordinary bridge replayed the three CDC inserts in order: {replayed}",
-              replayed == [(T, "INSERT", key) for key in IDS])
+        # df-before may come again: NATS acknowledged it before the fault, but CONFIRM_HOLD_MS had not yet confirmed
+        # it to the slot, so the slot replays it. Nothing else may: the transaction itself was never published.
+        ours = [event for event in replayed if event[2] in IDS]
+        extra = [event for event in replayed if event[2] not in IDS]
+        check(f"the ordinary bridge replayed the three CDC inserts once, in order: {replayed}",
+              ours == [(T, "INSERT", key) for key in IDS] and set(extra) <= {(T, "INSERT", "df-before")})
         check("... and the restarted bridge is alive", stack.procs[label].poll() is None)
     finally:
         try:

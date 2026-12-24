@@ -174,7 +174,9 @@ async def run(marker: str, n: Nats) -> int:
                 else:
                     r = pg_ctl("stop", "-m", "fast")
                     if r.returncode != 0:
-                        zb.bad(f"cycle {i}: fast stop hung — the §10cd step-aside regressed"); return failed + 1
+                        # pg_ctl's own words first: a wrong data directory failed here as a "regression" (2026-12-24).
+                        zb.bad(f"cycle {i}: pg_ctl stop -m fast failed: {(r.stderr or r.stdout).strip()[:200]} — "
+                               "a timeout here means the §10cd step-aside regressed"); return failed + 1
                     await asyncio.sleep(0.5)
                     pg_start()
                     deadline = time.monotonic() + 30

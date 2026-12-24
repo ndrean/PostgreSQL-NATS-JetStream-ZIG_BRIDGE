@@ -42,6 +42,10 @@ echo "service signing key: $SK_SERVICE"
 
 # ── the CLIENT signing key: the WHOLE per-principal grant block, ONCE ────────
 #
+# `DIRECT.GET.CDC_*` (as `bridge --init-nats` grants): at each reconnect a client reads the message at its
+# position by sequence, to notice a stream NATS rewrote after a power loss. Without it the check is skipped
+# with a warning ("the message at N cannot be read").
+#
 # `DIRECT.GET.VERDICTS.mutation_ack.{{name()}}.>` is what lets a client collect the
 # verdicts it MISSED while offline (PROTOCOL §7.4b): the outbox knows every msg_id it
 # awaits and a verdict is one message on `mutation_ack.<principal>.<msg_id>`, so a
@@ -70,6 +74,8 @@ nsc edit signing-key --account ZEBRIDGE --sk "$SK_CLIENT" --role client \
     --allow-pub "\$JS.API.CONSUMER.MSG.NEXT.KV_schemas.>" \
     --allow-pub "\$JS.API.STREAM.INFO.CDC_{{tag(tenant)}}" \
     --allow-pub "\$JS.API.STREAM.INFO.CDC_PUBLIC" \
+    --allow-pub "\$JS.API.DIRECT.GET.CDC_{{tag(tenant)}}" \
+    --allow-pub "\$JS.API.DIRECT.GET.CDC_PUBLIC" \
     --allow-pub "\$JS.API.STREAM.INFO.KV_schemas" \
     --allow-pub "\$JS.API.STREAM.MSG.GET.KV_schemas" \
     --allow-pub "\$JS.API.DIRECT.GET.KV_schemas.>" \
@@ -138,6 +144,8 @@ nsc edit signing-key --account ZEBRIDGE --sk "$SK_RESPONDER" --role responder \
     --allow-pub "\$JS.API.CONSUMER.MSG.NEXT.KV_schemas.>" \
     --allow-pub "\$JS.API.STREAM.INFO.CDC_{{tag(tenant)}}" \
     --allow-pub "\$JS.API.STREAM.INFO.CDC_PUBLIC" \
+    --allow-pub "\$JS.API.DIRECT.GET.CDC_{{tag(tenant)}}" \
+    --allow-pub "\$JS.API.DIRECT.GET.CDC_PUBLIC" \
     --allow-pub "\$JS.API.STREAM.INFO.KV_schemas" \
     --allow-pub "\$JS.API.STREAM.MSG.GET.KV_schemas" \
     --allow-pub "\$JS.API.DIRECT.GET.KV_schemas.>" \
