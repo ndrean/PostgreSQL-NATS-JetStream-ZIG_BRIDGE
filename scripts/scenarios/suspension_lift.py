@@ -69,16 +69,16 @@ def metrics_text() -> str:
 
 
 def refused_count() -> int:
-    """`bridge_refused_tables` from the probe's own /metrics — the registry as the bridge
-    sees it, with no publish latency between the decision and the observation."""
+    """test_types' entries in the registry, from the probe's own /metrics (`bridge_refused_table{table="test_types",…}`,
+    summed over reasons) — the registry as the bridge sees it, with no publish latency between the decision and the
+    observation. Only this table: the shared database may hold others the small buffer refuses for good (the examples'
+    wide schemas), and the total `bridge_refused_tables` then never returns to 0."""
     try:
         with urllib.request.urlopen(zb.http_base(probe=True) + "/metrics", timeout=3) as r:
-            for line in r.read().decode().splitlines():
-                if line.startswith("bridge_refused_tables"):
-                    return int(float(line.split()[-1]))
+            return int(sum(float(line.split()[-1]) for line in r.read().decode().splitlines()
+                           if line.startswith(f'bridge_refused_table{{table="{TABLE}",')))
     except Exception:  # noqa: BLE001
         return -1
-    return -1
 
 
 def wait_for(pred, seconds: float, step: float = 0.5) -> bool:

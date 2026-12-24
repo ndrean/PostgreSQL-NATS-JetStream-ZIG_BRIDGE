@@ -155,7 +155,13 @@ async def main():
             # wait for it rather than read whatever /metrics says at this moment.
             t_inv = time.monotonic()
             m = metrics()
-            while not gauge(m, "bridge_replication_slot_inventory_timestamp_seconds") and time.monotonic() - t_inv < 20:
+            # A pass taken before the stream attached shows our slot inactive (a slow boot, as on
+            # Compose, outlasts the first 5 s): wait for one that sees it active.
+            def own_active(m):
+                return any(l.startswith("bridge_replication_slot_active{") and 'self="true"' in l and l.endswith(" 1")
+                           for l in m.splitlines())
+            while not (gauge(m, "bridge_replication_slot_inventory_timestamp_seconds") and own_active(m)) \
+                    and time.monotonic() - t_inv < 20:
                 time.sleep(0.5)
                 m = metrics()
             slot = zb.BRIDGE_SLOT if hasattr(zb, "BRIDGE_SLOT") else None

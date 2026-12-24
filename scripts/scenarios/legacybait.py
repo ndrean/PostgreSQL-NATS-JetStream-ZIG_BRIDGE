@@ -36,6 +36,7 @@ Usage:  python scripts/scenarios/legacybait.py   (admin ZB_PSQL + probe-bridge e
 import subprocess
 import sys
 import time
+import urllib.request
 import uuid
 
 import zb
@@ -43,6 +44,42 @@ import zb
 LOG_A = "/tmp/zb_legacybait_a.log"
 LOG_B = "/tmp/zb_legacybait_b.log"
 LOG_C = "/tmp/zb_legacybait_c.log"
+
+
+def dropped() -> int:
+    """`bridge_refused_events_dropped_total` from the probe bridge's /metrics: the live counter. The log's
+    `REFUSED … event(s) dropped` line is the periodic status line and lags behind it."""
+    try:
+        with urllib.request.urlopen(zb.http_base(probe=True) + "/metrics", timeout=3) as r:
+            for line in r.read().decode().splitlines():
+                if line.startswith("bridge_refused_events_dropped_total "):
+                    return int(float(line.split()[-1]))
+    except Exception:  # noqa: BLE001
+        pass
+    return -1
+
+
+def settled_dropped(quiet_s: float = 5, timeout: float = 40) -> int:
+    """The count once it has not moved for `quiet_s`: the replay of the previous bridge's unconfirmed events is over."""
+    deadline = time.time() + timeout
+    last, since = dropped(), time.time()
+    while time.time() < deadline:
+        time.sleep(0.5)
+        now = dropped()
+        if now != last:
+            last, since = now, time.time()
+        elif time.time() - since >= quiet_s:
+            break
+    return last
+
+
+def wait_dropped_above(count: int, timeout: float) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if dropped() > count:
+            return True
+        time.sleep(0.5)
+    return False
 
 
 def main_sync():
@@ -132,11 +169,14 @@ def main_sync():
                 failed += 1
 
             # …and the touch re-earns it, which is the containment that remains.
+            dropped_before = settled_dropped()
             zb.psql(f"SET session_replication_role = replica; UPDATE public.test_types SET age = 98, updated_at = now() WHERE uid = '{uid}'")
             # A table refused at boot never reaches the decoder: its events are DROPPED at
             # the door, and the refusal's status line counts them. That count is the proof
             # the touch was contained.
-            if b.wait_for_log("REFUSED 'test_types' (row_too_large): 1 event(s) dropped", timeout=60):
+            # Compared with the count before the touch, not with 1: the first bridge's last touch was acknowledged
+            # by NATS but not yet confirmed (CONFIRM_HOLD_MS), so this bridge replays it and has dropped one already.
+            if dropped_before >= 0 and wait_dropped_above(dropped_before, timeout=60):
                 zb.ok("and a touch of the wide row is dropped at the door — the refusal counts it: the containment is derived from "
                       "the data every time, so the containment survives the scan's removal")
             else:
@@ -164,7 +204,9 @@ def main_sync():
             # BEFORE it even publishes its boot schemas (measured: the FATAL row-size lines
             # land ahead of the first "Published KV schema"). A repair cannot be judged by
             # "does it ever suspend again" — only by whether it RECOVERS.
-            if "SUSPENDING 'test_types'" in cbr.text():
+            # The replay may also land after the boot schema (on Compose it does): wait for it,
+            # because the 30 s cooldown starts at that suspension, not at boot.
+            if cbr.wait_for_log("SUSPENDING 'test_types'", timeout=15):
                 print("  ⓘ  the backlog replayed the historical wide event and re-suspended once — "
                       "expected: the row is gone, the WAL record of it is not")
 

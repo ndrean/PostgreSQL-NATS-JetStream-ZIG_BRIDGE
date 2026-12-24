@@ -16,7 +16,9 @@ no bridge exit. That is the contract asserted here. JetStream dedups by msg id i
 
   1. probe bridge up, baseline write → CDC_PUBLIC
   2. kill nats-server; commit N rows while it is down
-  3. the bridge stays up and the slot's confirmed_flush_lsn does NOT advance (nothing ACKed)
+  3. the bridge stays up and the slot's confirmed_flush_lsn stays before the outage's commit
+     (it may still move: CONFIRM_HOLD_MS confirms the baseline, which NATS acknowledged before
+     the kill, up to 6 s later — inside the outage)
   4. restart nats-server (same conf) — the SAME bridge process reconnects
   5. every uid written during the outage is in CDC_PUBLIC; duplicates counted, not failed
 """
@@ -75,6 +77,8 @@ async def main() -> int:
             if not nats_alive(pid): break
             time.sleep(0.2)
         outage = [f"{base}-{i:02d}" for i in range(N)]
+        # Everything NATS acknowledged is before this point; the outage's commit is after it.
+        outage_start = zb.psql("SELECT pg_current_wal_lsn()").strip()
         t0 = time.monotonic()
         write(outage)
         zb.ok(f"broker killed; {N} rows committed while it is down")
@@ -85,10 +89,13 @@ async def main() -> int:
         time.sleep(OUTAGE_S)
         flushed_after = zb.psql(f"SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name = '{slot}'").strip()
         alive = bridge.proc.poll() is None
-        if alive and flushed_after == flushed_before:
-            zb.ok(f"{OUTAGE_S}s without a broker: bridge still up, confirmed_flush_lsn held at {flushed_before} — nothing ACKed, WAL retained")
+        held = zb.psql(f"SELECT '{flushed_after}'::pg_lsn <= '{outage_start}'::pg_lsn").strip() == "t"
+        if alive and held:
+            zb.ok(f"{OUTAGE_S}s without a broker: bridge still up, confirmed_flush_lsn {flushed_before} → {flushed_after}, "
+                  f"not past the outage's commit (after {outage_start}) — nothing unacknowledged confirmed, WAL retained")
         else:
-            zb.bad(f"during the outage: alive={alive}, confirmed_flush_lsn {flushed_before} → {flushed_after} (an ACK without a publish would be data loss)")
+            zb.bad(f"during the outage: alive={alive}, confirmed_flush_lsn {flushed_before} → {flushed_after}, past the "
+                   f"outage's start {outage_start} (a confirm without a publish would be data loss)")
             failed += 1
 
         # ── 4. broker back — the SAME bridge reconnects ───────────────────────

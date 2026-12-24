@@ -12,9 +12,11 @@ claim from the LIVE system:
   2. the writer limit BITES: opening sleeper connections as bridge_writer runs
      into "too many connections for role" at the ceiling — the rule is enforced
      by PG, not by our prose;
-  3. the /enroll permit pool refuses a burst (some 503s) while still processing
-     within budget (some 403s for bogus codes), and /metrics answers 200 DURING
-     the burst — telemetry survives an enrollment flood;
+  3. a burst on /enroll is answered within budget — every answer a 403 (a bogus code,
+     processed) or a 503 (refused at the permit), never a failure for want of a
+     connection — and /metrics answers 200 DURING the burst. Since the permits hold
+     pooled writer connections (0.3.4), a bogus code is refused in milliseconds and a
+     burst rarely fills the pool, so 503s are counted, not required;
   4. skipped gracefully when enrollment is not armed (no ZB_SIGNING_SEED bridge).
 
 ⚠️ Step 2 briefly saturates the writer role's slots (a few seconds of pg_sleep):
@@ -135,12 +137,12 @@ def main():
             metrics_during = http_status("/metrics", timeout=10)
             codes = sorted(f.result() for f in futs)
         n503, n403 = codes.count(503), codes.count(403)
-        if n503 >= 1 and n403 >= 1:
+        if n403 >= 1 and n403 + n503 == len(codes):
             zb.ok(f"permit pool holds: burst of {BURST} → {n403}×403 (processed within budget), "
                   f"{n503}×503 (refused AT the permit)")
         else:
-            zb.bad(f"burst of {BURST} answered {codes} — expected a 403/503 mix; "
-                   "the permit pool is gone or sized past the burst")
+            zb.bad(f"burst of {BURST} answered {codes} — expected only 403s and 503s; anything else is a "
+                   "request that failed for want of a writer connection")
             failed += 1
         if metrics_during == 200:
             zb.ok("/metrics answered 200 DURING the burst — telemetry survives an enroll flood")

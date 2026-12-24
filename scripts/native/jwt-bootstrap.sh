@@ -27,6 +27,18 @@ export NKEYS_PATH="$XDG_DATA_HOME/nats/nsc/keys"
 CREDS="$ROOT/scripts/native/creds"
 mkdir -p "$CREDS"
 
+# nsc 2.16 makes post-quantum (ML-DSA) keys by default, which nats-server 2.15 cannot verify, and its key ids no
+# longer match the 56-character grep below: the account edit then failed with "a signing key is required".
+# Ed25519 for every key nsc makes here, asked for only where nsc knows the flag (nats-box's older nsc does not).
+ALG=()
+if command nsc add operator --help 2>&1 | grep -q -- '--alg'; then ALG=(--alg ed25519); fi
+nsc() {
+  case "$1 ${2:-}" in
+    "add operator"|"add account"|"add user"|"edit account") command nsc "$@" "${ALG[@]}" ;;
+    *) command nsc "$@" ;;
+  esac
+}
+
 nsc add operator --name ZeBridgeOp --sys 2>/dev/null || echo "operator exists"
 nsc add account ZEBRIDGE 2>/dev/null || echo "account exists"
 
@@ -41,6 +53,10 @@ nsc edit signing-key --account ZEBRIDGE --sk "$SK_SERVICE" --role service \
 echo "service signing key: $SK_SERVICE"
 
 # ── the CLIENT signing key: the WHOLE per-principal grant block, ONCE ────────
+#
+# `DIRECT.GET.CDC_*` (as `bridge --init-nats` grants): at each reconnect a client reads the message at its
+# position by sequence, to notice a stream NATS rewrote after a power loss. Without it the check is skipped
+# with a warning ("the message at N cannot be read").
 #
 # `DIRECT.GET.VERDICTS.mutation_ack.{{name()}}.>` is what lets a client collect the
 # verdicts it MISSED while offline (PROTOCOL §7.4b): the outbox knows every msg_id it
@@ -70,6 +86,8 @@ nsc edit signing-key --account ZEBRIDGE --sk "$SK_CLIENT" --role client \
     --allow-pub "\$JS.API.CONSUMER.MSG.NEXT.KV_schemas.>" \
     --allow-pub "\$JS.API.STREAM.INFO.CDC_{{tag(tenant)}}" \
     --allow-pub "\$JS.API.STREAM.INFO.CDC_PUBLIC" \
+    --allow-pub "\$JS.API.DIRECT.GET.CDC_{{tag(tenant)}}" \
+    --allow-pub "\$JS.API.DIRECT.GET.CDC_PUBLIC" \
     --allow-pub "\$JS.API.STREAM.INFO.KV_schemas" \
     --allow-pub "\$JS.API.STREAM.MSG.GET.KV_schemas" \
     --allow-pub "\$JS.API.DIRECT.GET.KV_schemas.>" \
@@ -138,6 +156,8 @@ nsc edit signing-key --account ZEBRIDGE --sk "$SK_RESPONDER" --role responder \
     --allow-pub "\$JS.API.CONSUMER.MSG.NEXT.KV_schemas.>" \
     --allow-pub "\$JS.API.STREAM.INFO.CDC_{{tag(tenant)}}" \
     --allow-pub "\$JS.API.STREAM.INFO.CDC_PUBLIC" \
+    --allow-pub "\$JS.API.DIRECT.GET.CDC_{{tag(tenant)}}" \
+    --allow-pub "\$JS.API.DIRECT.GET.CDC_PUBLIC" \
     --allow-pub "\$JS.API.STREAM.INFO.KV_schemas" \
     --allow-pub "\$JS.API.STREAM.MSG.GET.KV_schemas" \
     --allow-pub "\$JS.API.DIRECT.GET.KV_schemas.>" \

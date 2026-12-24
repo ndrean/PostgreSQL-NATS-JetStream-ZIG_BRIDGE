@@ -174,7 +174,9 @@ async def run(marker: str, n: Nats) -> int:
                 else:
                     r = pg_ctl("stop", "-m", "fast")
                     if r.returncode != 0:
-                        zb.bad(f"cycle {i}: fast stop hung — the §10cd step-aside regressed"); return failed + 1
+                        # pg_ctl's own words first: a wrong data directory failed here as a "regression" (2026-12-24).
+                        zb.bad(f"cycle {i}: pg_ctl stop -m fast failed: {(r.stderr or r.stdout).strip()[:200]} — "
+                               "a timeout here means the §10cd step-aside regressed"); return failed + 1
                     await asyncio.sleep(0.5)
                     pg_start()
                     deadline = time.monotonic() + 30
@@ -221,9 +223,19 @@ async def run(marker: str, n: Nats) -> int:
             # every one: the manual fallback's line and the transport hook's line
             # (§10cn). Honesty is equality with that ground truth, plus proof that
             # the library's silent self-heals — invisible before §10cn — are counted.
-            blog = br.text()
-            heals = blog.count("NATS transport reconnected")
-            manual = blog.count("NATS reconnected to")
+            # Metric and log are read together until they agree: bridge_connected is the publisher's flag, which may
+            # already say 1 while the library is still re-establishing, and that heal then logged after a metric read
+            # done ahead of the fd and thread checks (metric 40 vs log 39+2, 2026-12-24). A counter that misses a
+            # reconnect never agrees, so the wait cannot hide one.
+            agree_by = time.monotonic() + 20
+            while True:
+                nats_rc = gauge(metrics(), "bridge_nats_reconnects_total")
+                blog = br.text()
+                heals = blog.count("NATS transport reconnected")
+                manual = blog.count("NATS reconnected to")
+                if nats_rc == heals + manual or time.monotonic() > agree_by:
+                    break
+                await asyncio.sleep(1)
             if nats_rc == heals + manual and heals >= 1 and pg_rc >= int(PG_BOUNCES * 0.5):
                 zb.ok(f"the counters kept count: {nats_rc} NATS ({heals} silent self-heals + "
                       f"{manual} fallback) / {pg_rc} PG reconnects for "

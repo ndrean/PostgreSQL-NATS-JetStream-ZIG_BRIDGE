@@ -392,6 +392,12 @@ def pg_opts(port: str | int | None = None) -> str:
              if ln.strip().startswith("-c ")]
     if not flags:
         sys.exit("PG_FLAGS in scripts/native/up.sh parsed to nothing — refusing to guess")
+    # The memory flags are appended after the block, by ZB_PG_BENCH (first `PG_FLAGS+=`: bench, second: default).
+    # Reading the block alone restarted the cluster on 128 MB of shared_buffers again (found 2026-12-24).
+    sized = re.findall(r"^\s*PG_FLAGS\+=\((.*)\)\s*$", text, re.M)
+    if len(sized) != 2:
+        sys.exit("could not read the two sized PG_FLAGS+=(…) lines of scripts/native/up.sh — refusing to guess")
+    flags.append(sized[0 if os.environ.get("ZB_PG_BENCH", "0") == "1" else 1].strip())
     return f"-p {port or os.environ.get('NATIVE_PG_PORT', '5432')} " + " ".join(flags)
 
 

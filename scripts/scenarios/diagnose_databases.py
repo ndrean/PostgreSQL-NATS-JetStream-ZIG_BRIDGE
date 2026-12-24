@@ -2,8 +2,8 @@
 """`bridge --diagnose` on who may connect to the bridge's database (OPERATIONS "One database per client").
 
 Roles belong to the server and CONNECT is PUBLIC's by default, so on a server holding one database per
-client another client's login opens this one. On a private stack (recreate_recovery.Stack), on a local
-cluster that holds other databases, none of them locked:
+client another client's login opens this one. On a private stack (recreate_recovery.Stack), beside a database of its own that it leaves
+unlocked (and any others the cluster holds, none of them locked):
 
   1. this database open beside unlocked others: a warning, not a finding;
   2. another database locked, this one still open: a finding (database-per-client in use, this one forgotten);
@@ -48,6 +48,8 @@ def main():
 
     try:
         st.start({"alice": "acme"})
+        # case 1 needs an unlocked neighbour: a fresh cluster (Compose, CI) holds none
+        st.sql(f'CREATE DATABASE "{other}"', "postgres")
         others_locked = st.sql("SELECT count(*) FROM pg_database d WHERE NOT datistemplate AND datname NOT IN ('postgres', current_database()) "
                                "AND datacl IS NOT NULL AND NOT EXISTS (SELECT 1 FROM aclexplode(datacl) x WHERE x.grantee = 0 AND x.privilege_type = 'CONNECT')")
         if others_locked != "0":
@@ -56,7 +58,6 @@ def main():
         check("1. open beside unlocked others: a warning, not a finding",
               any("is open to every role, and this server holds" in l and "⚠️" in l for l in lines) and not any("🔴" in l for l in lines), "\n      ".join(lines) or out[-600:])
 
-        st.sql(f'CREATE DATABASE "{other}"', "postgres")
         lock(other, "postgres")
         n, lines, _ = diagnose()
         check("2. another database locked, this one open: a finding naming the fix",
