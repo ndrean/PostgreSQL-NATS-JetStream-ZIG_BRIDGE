@@ -69,8 +69,8 @@ services:
       retries: 30
 
   # One-shot: runs scripts/native/jwt-bootstrap.sh with nsc from the nats-box image. The keys and the
-  # resolver fragment go to scripts/dev/state/ (untracked), the .creds files to scripts/native/creds/
-  # where run.py reads them. Idempotent: an existing store is reused, the creds are written again.
+  # resolver fragment go to scripts/dev/state/ (untracked), the .creds files to scripts/dev/state/creds/,
+  # where run.py reads them on this stack. Idempotent: an existing store is reused, the creds are written again.
   nats-bootstrap:
     image: natsio/nats-box:latest
     container_name: zb-dev-nats-bootstrap
@@ -86,9 +86,9 @@ services:
     command:
       - >-
         apk add --no-cache bash >/dev/null &&
-        mkdir -p /work/scripts/dev/state /work/scripts/native/creds &&
+        mkdir -p /work/scripts/dev/state &&
         bash /work/scripts/native/jwt-bootstrap.sh &&
-        chown -R "$$OWNER" /work/scripts/dev/state /work/scripts/native/creds
+        chown -R "$$OWNER" /work/scripts/dev/state
     restart: "no"
 
   nats:

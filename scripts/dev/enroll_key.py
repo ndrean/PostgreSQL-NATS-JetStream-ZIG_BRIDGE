@@ -9,6 +9,7 @@ whose seed is in the store will do. Leaves the env file alone when its key is al
 otherwise replaces those two lines. Prints public keys only.
 
     python3 scripts/dev/enroll_key.py [env-file]     # default: the repository's bridge env file
+    ZB_STATE_DIR=scripts/native python3 scripts/dev/enroll_key.py   # the native stack's store
 """
 import base64
 import json
@@ -17,7 +18,8 @@ import pathlib
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-STORE = ROOT / "scripts/dev/state/nsc-store/data/nats/nsc"
+# ZB_STATE_DIR: the stack whose store signs (scripts/native/up.sh passes scripts/native); jwt-bootstrap.sh reads the same name.
+STORE = pathlib.Path(os.environ.get("ZB_STATE_DIR") or ROOT / "scripts/dev/state") / "nsc-store/data/nats/nsc"
 ENV = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / ("." + "env.bridge")
 
 
@@ -34,7 +36,7 @@ def seed_of(pub: str) -> str | None:
 def main() -> int:
     account_jwt = STORE / "stores/ZeBridgeOp/accounts/ZEBRIDGE/ZEBRIDGE.jwt"
     if not account_jwt.exists():
-        print(f"enroll_key: no dev account at {account_jwt} — run scripts/dev/up.sh first", file=sys.stderr)
+        print(f"enroll_key: no account at {account_jwt} — run this stack's up.sh first", file=sys.stderr)
         return 1
     if not ENV.exists():
         print(f"enroll_key: {ENV} does not exist", file=sys.stderr)

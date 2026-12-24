@@ -30,7 +30,12 @@ TOPOLOGY = json.loads((ROOT / "src" / "grammar.json").read_text())
 
 NATS_URL = os.environ.get("NATS_URL", "nats://127.0.0.1:4222")
 NKEY_SEED = os.environ.get("NATS_BRIDGE_NKEY_SEED")  # legacy; creds win when present
-CREDS_DIR = ROOT / "scripts" / "native" / "creds"
+# The stack's state directory: its nsc store, resolver fragment and creds. Compose (ZB_NATS_CONTAINER) keeps it in
+# scripts/dev/state, scripts/linux/up.sh names it with ZB_JWT_STATE, the native stack is scripts/native. Each bootstrap
+# writes its creds beside its own store, so the creds of one stack never shadow another's.
+JWT_STATE = (pathlib.Path(os.environ["ZB_JWT_STATE"]) if os.environ.get("ZB_JWT_STATE")
+             else ROOT / "scripts" / ("dev/state" if os.environ.get("ZB_NATS_CONTAINER") else "native"))
+CREDS_DIR = JWT_STATE / "creds"
 
 
 def _psql_binary() -> str:
@@ -417,7 +422,7 @@ def jwt_stack() -> dict:
     # ZB_JWT_STATE: a stack whose state directory is elsewhere (scripts/linux/up.sh, a plain-process stack with the
     # compose stack's layout: resolver.conf beside the store, included by the server).
     custom = os.environ.get("ZB_JWT_STATE")
-    state = pathlib.Path(custom) if custom else ROOT / "scripts" / ("dev/state" if NATS_CONTAINER else "native")
+    state = JWT_STATE
 
     def key_file(pub: str) -> pathlib.Path:
         # nsc names the file after the public key; where under the store depends on its version and on

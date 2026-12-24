@@ -14,7 +14,9 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIBZB = os.path.dirname(HERE)                 # libzb/
 REPO = os.path.dirname(LIBZB)                 # the repo root
-CREDS_DIR = os.path.join(REPO, "scripts", "native", "creds")
+# The same rule as scripts/scenarios/zb.py JWT_STATE: each stack's creds sit beside its own nsc store.
+CREDS_DIR = os.path.join(os.environ.get("ZB_JWT_STATE") or os.path.join(
+    REPO, "scripts", "dev/state" if os.environ.get("ZB_NATS_CONTAINER") else "native"), "creds")
 # The grammar is compiled into libzb (§10dq): no path to hand a client any more.
 
 _EXT = {"darwin": ".dylib", "linux": ".so", "win32": ".dll"}

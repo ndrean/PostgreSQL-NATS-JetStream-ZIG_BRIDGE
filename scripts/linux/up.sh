@@ -74,7 +74,7 @@ PG_OPTS="-p $PGPORT -c listen_addresses=127.0.0.1 -c unix_socket_directories=/tm
 # compose.yml says wal_compression=zstd, which needs a server built with zstd: `on` is accepted by every build
 PG_OPTS="$PG_OPTS -c wal_compression=on"
 
-mkdir -p "$STATE" "$ROOT/scripts/native/creds" "$(dirname "$NATS_PID")"
+mkdir -p "$STATE" "$(dirname "$NATS_PID")"
 if [ -n "$PG_OS_USER" ]; then
   mkdir -p "$(dirname "$PGDATA")"; chown "$PG_OS_USER" "$(dirname "$PGDATA")"
   touch "$PG_LOG"; chown "$PG_OS_USER" "$PG_LOG"
@@ -151,12 +151,13 @@ fi
 
 cat <<EOF
 
-[linux] up. PostgreSQL 127.0.0.1:$PGPORT ($PGBIN), NATS 127.0.0.1:4222 (operator mode), credentials in scripts/native/creds/.
+[linux] up. PostgreSQL 127.0.0.1:$PGPORT ($PGBIN), NATS 127.0.0.1:4222 (operator mode), credentials in $STATE/creds/.
 The database is EMPTY. The next steps (the exports, reprovision.py, the bridge, the groups) are in scripts/linux/README.md,
 from its step 3. In every terminal, after the activation and env-file lines of that step:
 
      export NATS_URL=nats://127.0.0.1:4222
      export ZB_PGBIN="$PGBIN" ZB_PG_CTL="$HERE/pg_ctl" ZB_JWT_STATE="$STATE"
+     export NATS_CREDS="$STATE/creds/bridge.creds"   # this stack's, not the env file's native ones
      # (no ZB_NATS_CONTAINER: the scenarios signal the nats-server process, whose pid is in scripts/native/nats-server.pid)
 
 Stop with scripts/linux/down.sh (--clean wipes the data, the keys and the credentials).

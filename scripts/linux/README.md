@@ -58,6 +58,7 @@ set -a && . ./.env.bridge && set +a
 export BRIDGE_CDC_PUBLICATION=zb_pub
 export NATS_URL=nats://127.0.0.1:4222
 export ZB_PGBIN=/usr/lib/postgresql/18/bin ZB_PG_CTL=$PWD/scripts/linux/pg_ctl ZB_JWT_STATE=$PWD/scripts/linux/state
+export NATS_CREDS=$PWD/scripts/linux/state/creds/bridge.creds   # this stack's, after the env file (which names the native ones)
 ```
 
 The last two lines are the ones `up.sh` prints with your values.
@@ -123,7 +124,7 @@ If a scenario outside this table fails, its log (`run.py` prints the path) is wh
 ## Where things are
 
 `scripts/linux/state/` (untracked: the keys sign every credential) holds the `nsc` store, `resolver.conf`, the generated `nats-server.conf` (that of `scripts/dev` with its two container paths made local), the JetStream directory and the logs (`postgres.log`, `nats-server.log`, `jwt-bootstrap.log`).
-`pg.env` there is what `scripts/linux/pg_ctl` reads. The `.creds` files go to `scripts/native/creds/`, where `run.py` reads them.
+`pg.env` there is what `scripts/linux/pg_ctl` reads. The `.creds` files go to `state/creds/`, where `run.py` reads them when `ZB_JWT_STATE` names this directory.
 
 Run as root (a container, a sandbox), PostgreSQL starts as the `postgres` operating-system user, because it refuses to run as root, and its data lives in `/var/lib/zebridge-dev/pgdata` (that user cannot traverse most home directories).
 As any other user it lives in `scripts/linux/state/pgdata`. `ZB_PGDATA` moves it.

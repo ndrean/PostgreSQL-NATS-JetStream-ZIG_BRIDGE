@@ -5,8 +5,8 @@
 #   scripts/linux/down.sh --clean    # also remove the data, the minted keys and the credentials
 #
 # --clean is destructive and deliberately not the default: it deletes the database and the JetStream
-# data, and the nsc keys that sign every credential (the .creds files in scripts/native/creds/ cannot
-# be reproduced without them, so they go too).
+# data, and the nsc keys that sign every credential with the .creds files they signed (state/creds/).
+# The native stack's creds are not touched.
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -32,7 +32,7 @@ if [ -r "$STATE/pg.env" ]; then
 fi
 
 if [ "${1:-}" = "--clean" ]; then
-  echo "[linux] removing the data, scripts/linux/state/ and scripts/native/creds/ — the next up.sh mints new ones"
+  echo "[linux] removing the data and scripts/linux/state/ — the next up.sh mints new keys and credentials"
   [ -n "$PGDATA" ] && rm -rf "$PGDATA"
-  rm -rf "$STATE" "$ROOT/scripts/native/creds"
+  rm -rf "$STATE"
 fi
