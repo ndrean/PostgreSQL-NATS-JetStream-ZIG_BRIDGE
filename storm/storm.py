@@ -70,9 +70,17 @@ def enroll(args):
                 time.sleep(0.5 + attempt * 0.2)
         raise RuntimeError(f"invite {i}: still busy after 30 tries")
 
+    def enroll_one(i_code):
+        try:
+            return one(i_code)
+        finally:
+            # only the identity is kept: on a RAM-backed /tmp (Debian 13) 5000 first-sync replicas held 15 GB
+            for f in scratch.glob(f"{i_code[0]:04d}.db*"):
+                f.unlink(missing_ok=True)
+
     t0 = time.monotonic()
     with ThreadPoolExecutor(args.parallel) as ex:
-        results = list(ex.map(one, enumerate(codes)))
+        results = list(ex.map(enroll_one, enumerate(codes)))
     print(f"{results.count('enrolled')} enrolled, {results.count('kept')} kept, in {time.monotonic() - t0:.1f} s → {ids}")
 
 
