@@ -9,6 +9,7 @@
 #   start [nats]   nats-server, then (without `nats`) admission, the bridge and the sweeper
 #   kill           SIGKILL nats-server, as a crash
 #   conns          the server's connection count
+#   consumers      the consumers on CDC_PUBLIC (one per app, and a reconnect leaves the old one for 2 minutes)
 #   stop           every unit started here
 #
 # shortcut: a throwaway stack — operator.store stays on this machine and the services run as root;
@@ -98,8 +99,12 @@ kill)
 conns)
   curl -fs http://127.0.0.1:8222/varz | python3 -c 'import json,sys; print(json.load(sys.stdin)["connections"])' 2>/dev/null || echo 0
   ;;
+consumers)
+  nats --creds $E/creds/bridge.creds -s nats://127.0.0.1:4222 stream info CDC_PUBLIC -j 2>/dev/null |
+    python3 -c 'import json,sys; print(json.load(sys.stdin)["state"]["consumer_count"])' 2>/dev/null || echo "?"
+  ;;
 stop)
   for u in $UNITS; do systemctl stop "$u" 2>/dev/null || true; done
   ;;
-*) echo "usage: hub.sh setup | init ADDR N | start [nats] | kill | conns | stop" >&2; exit 2 ;;
+*) echo "usage: hub.sh setup | init ADDR N | start [nats] | kill | conns | consumers | stop" >&2; exit 2 ;;
 esac

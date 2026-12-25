@@ -64,7 +64,7 @@ while True:
     cols = ""
     for k, (_, g) in enumerate(groups):
         usec, mem = group(g)
-        cols += f",{(usec - prev_g[k]) / dt / 1e4:.0f},{mem}"
+        cols += f",{max(0, usec - prev_g[k]) / dt / 1e4:.0f},{mem}"   # 0 once the unit has ended
         prev_g[k] = usec
     prev, prev_net, t_prev = now, now_net, t
     try:
