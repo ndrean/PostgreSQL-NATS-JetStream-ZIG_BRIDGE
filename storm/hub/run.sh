@@ -111,7 +111,7 @@ say "storm: all $total back $took s after nats-server answered"
 for h in "$GEN" $GEN2; do
   share "$h"
   while on "$h" 'systemctl is-active -q storm-apps'; do sleep 5; done
-  on "$h" 'sudo journalctl -u storm-apps -o cat' > "$R/apps$k.log"
+  on "$h" "sudo journalctl -u storm-apps -o cat --since @$((start_at - 120))" > "$R/apps$k.log"
   { echo "$h:"; grep -v '^info(' "$R/apps$k.log"; } >> "$R/summary.txt"
   on "$h" 'sudo systemctl stop storm-sample-gen; sudo sh generator.sh stop'
   on "$h" 'cat gen.csv' > "$R/gen$k.csv"
