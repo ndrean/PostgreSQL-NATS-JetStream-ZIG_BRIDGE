@@ -1,7 +1,8 @@
 #!/bin/sh
 # On the server under test, as root, from the folder run.sh copied:
 #   setup              kernel limits, nats-server and the nats CLI
-#   start plain|tls    nats-server with MQTT on 1883 (plain) or 8883 (TLS), and the stream READINGS_acme
+#   start plain|tls    nats-server with MQTT on 1883 (plain) or 8883 (TLS), and the stream READINGS_acme;
+#                      CPUS=0-3 MEM=15G confine it to those CPUs and that memory (a smaller machine)
 #   kill               SIGKILL nats-server, as a crash
 #   conns              the server's connection count
 set -eu
@@ -37,7 +38,8 @@ start)
       printf 'mqtt {\n  port: 1883\n}\n'
     fi
   } > "$D/run.conf"
-  systemd-run -q --unit storm-nats --collect -p LimitNOFILE=4000000 /usr/local/bin/nats-server -c "$D/run.conf"
+  systemd-run -q --unit storm-nats --collect -p LimitNOFILE=4000000 ${CPUS:+-p AllowedCPUs=$CPUS} ${MEM:+-p MemoryMax=$MEM} \
+    /usr/local/bin/nats-server -c "$D/run.conf"
   for _ in $(seq 1 100); do curl -fs http://127.0.0.1:8222/healthz >/dev/null && break; sleep 0.2; done
   nats_cli stream info READINGS_acme >/dev/null 2>&1 ||
     nats_cli stream add READINGS_acme --subjects 'sensors.acme.>' --storage file --retention limits \

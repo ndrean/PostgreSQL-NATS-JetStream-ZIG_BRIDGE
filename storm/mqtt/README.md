@@ -11,7 +11,7 @@ storm/mqtt/prepare.sh storm/mqtt/bundle          # throwaway operator, sensor JW
 
 ## The run
 
-Both machines must be in the same region, on Ubuntu 24.04, reachable with your SSH key, with passwordless `sudo`.
+Both machines must be in the same region, on Ubuntu 24.04 or Debian 13, reachable with your SSH key, with passwordless `sudo`.
 
 ```sh
 SERVER=ubuntu@<server ip> GEN=ubuntu@<generator ip> storm/mqtt/run.sh
@@ -22,6 +22,7 @@ SERVER=ubuntu@<server ip> GEN=ubuntu@<generator ip> storm/mqtt/run.sh
 - `RATE`: new connections per second during the ramp (default 1000).
 - `HOLD`: seconds held after each step (default 60).
 - `MODES`: `plain tls` (default), or one of the two.
+- `CPUS`, `MEM`: confine nats-server to a smaller machine's share, e.g. `CPUS=0-3 MEM=15G` for 4 vCPUs (systemd `AllowedCPUs`, `MemoryMax`). The kernel's network work still uses every core.
 
 The results go to `storm/mqtt/results/<date>/`:
 - `summary.txt`: one line per step and per storm;

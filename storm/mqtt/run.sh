@@ -9,6 +9,7 @@
 # RATE         new connections per second during the ramp (default 1000)
 # HOLD         seconds to hold after each step (default 60)
 # MODES        "plain tls" (default), or one of them
+# CPUS, MEM    confine nats-server, e.g. CPUS=0-3 MEM=15G for a 4-vCPU machine (default: the whole server)
 # Results: storm/mqtt/results/<date>/{server,gen}-<mode>.csv and summary.txt
 set -eu
 H=$(cd "$(dirname "$0")" && pwd)
@@ -44,7 +45,7 @@ reach() {
 
 for mode in $MODES; do
   port=1883; [ "$mode" = tls ] && port=8883
-  ssh "$SERVER" "sudo storm-mqtt/server.sh start $mode"
+  ssh "$SERVER" "sudo CPUS=${CPUS:-} MEM=${MEM:-} storm-mqtt/server.sh start $mode"
   ssh "$SERVER" "sudo systemd-run -q --unit storm-sample-server --collect python3 \$HOME/storm-mqtt/sample.py \$HOME/storm-mqtt/server-$mode.csv"
   ssh "$GEN" "sudo systemd-run -q --unit storm-sample-gen --collect python3 \$HOME/storm-mqtt/sample.py \$HOME/storm-mqtt/gen-$mode.csv"
   total=0; i=0
@@ -59,7 +60,7 @@ for mode in $MODES; do
   say "$mode storm: SIGKILL nats-server with $(conns) connected"
   ssh "$SERVER" 'sudo storm-mqtt/server.sh kill'
   t0=$(date +%s)
-  ssh "$SERVER" "sudo storm-mqtt/server.sh start $mode"
+  ssh "$SERVER" "sudo CPUS=${CPUS:-} MEM=${MEM:-} storm-mqtt/server.sh start $mode"
   took=$(reach "$total" 600)
   say "$mode storm: all $total back $took s after nats-server answered, $(($(date +%s) - t0)) s after the kill"
   sleep "$HOLD"

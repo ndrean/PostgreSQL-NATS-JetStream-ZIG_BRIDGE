@@ -14,7 +14,8 @@ setup)
   sysctl -qw net.ipv4.ip_local_port_range="1024 65535" fs.nr_open=4194304
   if [ ! -x "$D/bench/bin/emqtt_bench" ]; then
     mkdir -p "$D/bench"
-    curl -fsSL "https://github.com/emqx/emqtt-bench/releases/download/$EB/emqtt-bench-$EB-ubuntu24.04-amd64.tar.gz" | tar xz -C "$D/bench"
+    . /etc/os-release   # the builds are per distribution: ubuntu24.04, debian13, ...
+    curl -fsSL "https://github.com/emqx/emqtt-bench/releases/download/$EB/emqtt-bench-$EB-$ID$VERSION_ID-amd64.tar.gz" | tar xz -C "$D/bench"
   fi
   ;;
 start)
