@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A sensor gateway on a leaf's MQTT, revoked at the hub: the revocation reaches the leaf through its trust feed.
 
-A truck or a depot runs a leaf; its BLE gateway publishes readings to the leaf over MQTT, and the leaf
+A depot or a regional datacenter runs a leaf; the BLE gateways publish readings to it over MQTT, and the leaf
 carries them to the hub's READINGS_<tenant>. The gateway's JWT is a bearer token, checked by the LEAF
 against its own copy of the account JWT. A revocation is written at the hub (`bridge --revoke --key`),
 and the leaf learns of it only through the signed account feed its watcher polls
