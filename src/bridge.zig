@@ -58,6 +58,7 @@ comptime {
     _ = @import("admin_invite.zig");
     _ = @import("demo_invites.zig");
     _ = @import("http_respond.zig");
+    _ = @import("jwt_mint.zig");
     _ = @import("admin_revoke.zig");
     _ = @import("array.zig");
     _ = @import("batch_publisher.zig");

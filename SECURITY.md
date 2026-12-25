@@ -612,6 +612,7 @@ than the convenience:
 * permissions come from the **signing key's template**, not from the user JWT: a
   compromised minting service can name a user but cannot widen what that user may do;
 * the JWT **expires**, so a leaked token has a bounded window.
+* each tenant is **one tag**: the name and tags come from the database and the key from the request, and the bridge escapes every string it writes into the claims, so a tenant or principal holding `"` cannot add a second `tenant:` tag (which `{{tag(tenant)}}` would expand into another tenant's grants). `/enroll` accepts only a user key that decodes (base32, checksum, `U` prefix), before it spends the invite.
 
 A leaked `ZB_SIGNING_SEED` can mint a token for any principal: replace the key with
 `bridge --init-nats --rotate-client-key` ([DEPLOYMENT, The NATS identity](DEPLOYMENT.md#the-nats-identity)).

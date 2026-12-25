@@ -41,6 +41,35 @@ fn base32Encode(out: []u8, input: []const u8) []const u8 {
 
 pub const MintError = error{ BadSeed, OutOfMemory };
 
+/// A user public key that decodes: base32, the CRC, the 'U' prefix and a valid Ed25519 point.
+/// The length and first letter are not enough: `user_pub` becomes the JWT's `sub`, and an invite
+/// is spent on it. nkeys has no public decoder, but `verify` decodes the key before it looks at
+/// the signature: an error is a bad key, `false` (an all-zero signature never verifies) a good one.
+pub fn isUserKey(text: []const u8) bool {
+    _ = nats.nkeys.verify(.user, text, "", @splat(0)) catch return false;
+    return true;
+}
+
+/// `s` as the inside of a JSON string. A tenant may hold `"` or `\` (the database's tenant guard
+/// refuses only what cannot be a subject token), and unescaped it would close its tag and open
+/// another: `acme","tenant:globex` was two tags, and the role template's `{{tag(tenant)}}` expands
+/// each, so the JWT would carry globex's grants too.
+fn appendJsonEscaped(a: std.mem.Allocator, out: *std.ArrayList(u8), s: []const u8) !void {
+    for (s) |ch| switch (ch) {
+        '"' => try out.appendSlice(a, "\\\""),
+        '\\' => try out.appendSlice(a, "\\\\"),
+        0...0x1f, 0x7f => try out.print(a, "\\u{x:0>4}", .{ch}),
+        else => try out.append(a, ch),
+    };
+}
+
+fn jsonEscaped(a: std.mem.Allocator, s: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try appendJsonEscaped(a, &out, s);
+    return out.toOwnedSlice(a);
+}
+
 /// Returns the signed JWT (caller frees). `signing_seed_text` is the scoped
 /// signing key's seed ("SA..."), `account_pub` the account's public key ("A..."),
 /// `user_pub` the client-generated user public key ("U...") — the seed side of
@@ -113,20 +142,30 @@ pub fn mint(
         "\"nats\":{{\"pub\":{{}},\"sub\":{{}}," ++
         "\"issuer_account\":\"{s}\",\"tags\":[{s}],\"type\":\"user\",\"version\":2}}}}";
 
+    // Every string from outside this function is escaped: the principal and tenants come from the
+    // database, user_pub from the request.
     var tags: std.ArrayList(u8) = .empty;
     defer tags.deinit(allocator);
     for (tenants, 0..) |t, i| {
         if (i > 0) try tags.append(allocator, ',');
-        try tags.print(allocator, "\"tenant:{s}\"", .{t});
+        try tags.appendSlice(allocator, "\"tenant:");
+        try appendJsonEscaped(allocator, &tags, t);
+        try tags.append(allocator, '"');
     }
-    const hashed = try std.fmt.allocPrint(allocator, claims_fmt, .{ "", iat, exp, iss, principal, user_pub, account_pub, tags.items });
+    const name = try jsonEscaped(allocator, principal);
+    defer allocator.free(name);
+    const sub = try jsonEscaped(allocator, user_pub);
+    defer allocator.free(sub);
+    const acct = try jsonEscaped(allocator, account_pub);
+    defer allocator.free(acct);
+    const hashed = try std.fmt.allocPrint(allocator, claims_fmt, .{ "", iat, exp, iss, name, sub, acct, tags.items });
     defer allocator.free(hashed);
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(hashed, &digest, .{});
     var jti_buf: [56]u8 = undefined;
     const jti = base32Encode(&jti_buf, &digest);
 
-    const claims = try std.fmt.allocPrint(allocator, claims_fmt, .{ jti, iat, exp, iss, principal, user_pub, account_pub, tags.items });
+    const claims = try std.fmt.allocPrint(allocator, claims_fmt, .{ jti, iat, exp, iss, name, sub, acct, tags.items });
     defer allocator.free(claims);
 
     const header = "{\"typ\":\"JWT\",\"alg\":\"ed25519-nkey\"}";
@@ -151,4 +190,61 @@ pub fn mint(
     _ = b64.encode(out.items[s_start..], &sig);
 
     return out.toOwnedSlice(allocator);
+}
+
+fn testKey(t: nats.nkeys.KeyType, fill: u8, seed_buf: *[nats.nkeys.seed_text_len]u8) []const u8 {
+    const raw: [32]u8 = @splat(fill);
+    return nats.nkeys.encodeSeed(t, &raw, seed_buf);
+}
+
+test "mint: a tenant or a name holding quotes stays one string, never a second tag" {
+    const a = std.testing.allocator;
+    var sk_buf: [nats.nkeys.seed_text_len]u8 = undefined;
+    var acct_buf: [nats.nkeys.seed_text_len]u8 = undefined;
+    var user_buf: [nats.nkeys.seed_text_len]u8 = undefined;
+    var acct_kp = try nats.nkeys.SeedKeyPair.fromSeed(testKey(.account, 2, &acct_buf));
+    var user_kp = try nats.nkeys.SeedKeyPair.fromSeed(testKey(.user, 3, &user_buf));
+    var acct_pub: [nats.nkeys.public_key_text_len]u8 = undefined;
+    var user_pub: [nats.nkeys.public_key_text_len]u8 = undefined;
+
+    const evil_tenant = "acme\",\"tenant:globex";
+    const evil_name = "eve\\\",\"x\":\"y";
+    const jwt = try mint(a, testKey(.account, 1, &sk_buf), acct_kp.publicKeyText(&acct_pub), evil_name, &.{evil_tenant}, user_kp.publicKeyText(&user_pub), 60, 1_700_000_000);
+    defer a.free(jwt);
+
+    var parts = std.mem.splitScalar(u8, jwt, '.');
+    _ = parts.next();
+    const c64 = parts.next().?;
+    const dec = std.base64.url_safe_no_pad.Decoder;
+    const claims = try a.alloc(u8, try dec.calcSizeForSlice(c64));
+    defer a.free(claims);
+    try dec.decode(claims, c64);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, claims, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings(evil_name, root.get("name").?.string);
+    try std.testing.expect(root.get("x") == null);
+    const tags = root.get("nats").?.object.get("tags").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), tags.len);
+    try std.testing.expectEqualStrings("tenant:" ++ evil_tenant, tags[0].string);
+}
+
+test "isUserKey: only a key that decodes, with its checksum and the user prefix" {
+    var buf: [nats.nkeys.seed_text_len]u8 = undefined;
+    var kp = try nats.nkeys.SeedKeyPair.fromSeed(testKey(.user, 7, &buf));
+    var pub_buf: [nats.nkeys.public_key_text_len]u8 = undefined;
+    const good = kp.publicKeyText(&pub_buf);
+    try std.testing.expect(isUserKey(good));
+
+    var bad = pub_buf;
+    bad[20] = if (bad[20] == 'A') 'B' else 'A'; // one letter off: the CRC no longer matches
+    try std.testing.expect(!isUserKey(&bad));
+    try std.testing.expect(!isUserKey("UAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")); // the old check's shape: length and prefix only
+    try std.testing.expect(!isUserKey("U\",\"nats\":{\"pub\":{\"allow\":[\">\"]}},\"x\":\"AAAAAAAAAAAAAAAA"));
+
+    var acct_buf: [nats.nkeys.seed_text_len]u8 = undefined;
+    var acct = try nats.nkeys.SeedKeyPair.fromSeed(testKey(.account, 7, &acct_buf));
+    var acct_pub: [nats.nkeys.public_key_text_len]u8 = undefined;
+    try std.testing.expect(!isUserKey(acct.publicKeyText(&acct_pub))); // an account key, not a user's
 }

@@ -535,7 +535,7 @@ pub const Server = struct {
         const code = queryParam(target, "code") orelse "";
         const user_pub = queryParam(target, "user_pubkey") orelse "";
         if (code.len < Config.Http.enroll_code_min_len or code.len > Config.Http.enroll_code_max_len or
-            user_pub.len != nats.nkeys.public_key_text_len or user_pub[0] != 'U')
+            !jwt_mint.isUserKey(user_pub))
         {
             try http_respond.respond(req, "{\"error\":\"bad request\"}\n", .{ .status = .bad_request, .extra_headers = cors });
             return;
