@@ -11,6 +11,8 @@
 # SETTLE       seconds from the apps' start to their first marker (default 120): the cold seeds must be over
 # MARKERS      seconds of markers (default 120), one write a second from app 0 through admission, PostgreSQL
 #              and the bridge to every app; nats-server is SIGKILLed KILL_AFTER s into them (default 30)
+# KILLS        2: a second SIGKILL KILL2_GAP s (default 10) after everything is back from the first, while the first
+#              storm's old consumers still linger: up to three per app on CDC_PUBLIC, against default_max_consumers
 # GEN2, APPS2  a second generator and its apps (default: none): it enrolls and starts its apps with GEN's, and its
 #              app 0 writes markers too (each generator times its own)
 # EB_DIST      the emqtt-bench build for a generator whose OS has none (e.g. ubuntu24.04 on Ubuntu 26.04)
@@ -73,7 +75,7 @@ done
 # ── 1. every app enrolls at once ──────────────────────────────────────────────
 say "enroll: $ALL apps through http://$ADDR:27434/enroll"
 for h in "$GEN" $GEN2; do
-  on "$h" "sudo rm -rf ids run /tmp/storm-enroll && sudo systemd-run -q --wait --unit storm-enroll --collect -p WorkingDirectory=\$PWD \
+  on "$h" "sudo rm -rf ids run wlogs /tmp/storm-enroll && sudo mkdir wlogs && sudo systemd-run -q --wait --unit storm-enroll --collect -p WorkingDirectory=\$PWD \
     \$PWD/venv/bin/python storm.py enroll codes.txt ids --bridge http://$ADDR:27434 --parallel 32 && sudo journalctl -u storm-enroll -o cat | grep enrolled, | tail -1" \
     | sed "s/^/$h: /" | tee -a "$R/summary.txt" &
 done
@@ -95,24 +97,34 @@ for h in "$GEN" $GEN2; do
   share "$h"
   on "$h" "sudo systemd-run -q --unit storm-apps --collect -p LimitNOFILE=1048576 -p WorkingDirectory=\$PWD \
     \$PWD/venv/bin/python storm.py run ids $((last - first + 1)) --bridge http://$ADDR:27434 --start-at $start_at \
-    --settle $SETTLE --markers $MARKERS --json apps.json"
+    --settle $SETTLE --markers $MARKERS --json apps.json --worker-logs \$PWD/wlogs"
 done
 took=$(reach $((base + ALL)) $((start_at - $(date +%s) + SETTLE + 60)))
 say "apps: $ALL connected ${took} s after their launch; server $(ssh "$SERVER" 'free -m | awk "/Mem/{print \$3}"') MB used"
 kill_at=$((start_at + SETTLE + KILL_AFTER))
 sleep $((kill_at - $(date +%s) > 0 ? kill_at - $(date +%s) : 0))
 total=$(conns)
-say "storm: SIGKILL nats-server with $total connected"
+say "storm: SIGKILL nats-server with $total connected, $(on "$SERVER" 'sudo sh hub.sh consumers') consumers on CDC_PUBLIC"
 on "$SERVER" 'sudo sh hub.sh kill && sudo sh hub.sh start nats'
 took=$(reach "$total" 600)
-say "storm: all $total back $took s after nats-server answered"
+say "storm: all $total back $took s after nats-server answered, $(on "$SERVER" 'sudo sh hub.sh consumers') consumers on CDC_PUBLIC"
+if [ "${KILLS:-1}" -ge 2 ]; then
+  sleep "${KILL2_GAP:-10}"
+  say "storm 2: SIGKILL nats-server with $(conns) connected, $(on "$SERVER" 'sudo sh hub.sh consumers') consumers on CDC_PUBLIC"
+  on "$SERVER" 'sudo sh hub.sh kill && sudo sh hub.sh start nats'
+  took=$(reach "$total" 600)
+  say "storm 2: all $total back $took s after nats-server answered, $(on "$SERVER" 'sudo sh hub.sh consumers') consumers on CDC_PUBLIC"
+  sleep 20
+  say "storm 2: $(on "$SERVER" 'sudo sh hub.sh consumers') consumers on CDC_PUBLIC 20 s later"
+fi
 
 # ── results ───────────────────────────────────────────────────────────────────
 for h in "$GEN" $GEN2; do
   share "$h"
   while on "$h" 'systemctl is-active -q storm-apps'; do sleep 5; done
   on "$h" "sudo journalctl -u storm-apps -o cat --since @$((start_at - 120))" > "$R/apps$k.log"
-  { echo "$h:"; grep -v '^info(' "$R/apps$k.log"; } >> "$R/summary.txt"
+  { echo "$h:"; grep -v '^info(' "$R/apps$k.log"
+    echo "  worker logs: $(on "$h" "sudo cat wlogs/*.log | grep -c MaximumConsumers" || true) lines name MaximumConsumersLimit"; } >> "$R/summary.txt"
   on "$h" 'sudo systemctl stop storm-sample-gen; sudo sh generator.sh stop'
   on "$h" 'cat gen.csv' > "$R/gen$k.csv"
   on "$h" 'sudo cat apps.json' > "$R/apps$k.json"
