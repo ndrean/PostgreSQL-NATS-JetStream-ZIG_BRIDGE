@@ -1,7 +1,8 @@
 #!/bin/sh
 # On the load generator, as root, from the folder run.sh copied:
 #   setup                                        kernel limits and emqtt-bench
-#   start NAME HOST PORT COUNT FIRST RATE [tls]  COUNT gateways numbered from FIRST, connecting at RATE/s,
+#   start NAME HOST PORT COUNT FIRST RATE MODE [SRC]  COUNT gateways numbered from FIRST, connecting at RATE/s
+#                                                (MODE plain|tls; SRC a local IPv6 to dial an IPv6 HOST from),
 #                                                each publishing one reading every 30 s and reconnecting
 #   stop                                         every gateway started here
 set -eu
@@ -25,7 +26,7 @@ start)
   systemd-run -q --unit "storm-gen-$name" --collect -p LimitNOFILE=4000000 \
     "$D/bench/bin/emqtt_bench" pub -h "$host" -p "$port" -V 4 $ssl -c "$count" -n "$first" -R "$rate" \
     --prefix "gw" --shortids -u storm -P "$(cat "$D/sensor.jwt")" -t 'sensors/acme/storm/%i/temp' \
-    -m '{"value":4.2}' -I 30000 --num-retry-connect 1000 --reconnect 1000
+    -m '{"value":4.2}' -I 30000 --num-retry-connect 1000 --reconnect 1000 ${9:+--ifaddr $9}
   ;;
 stop)
   systemctl stop 'storm-gen-*' 2>/dev/null || true

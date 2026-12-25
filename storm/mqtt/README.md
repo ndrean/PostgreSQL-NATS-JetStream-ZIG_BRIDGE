@@ -42,3 +42,23 @@ The scratch VPS (2 vCPU, 3.8 GB) ran as both server and generator, nats-server 2
 | All back after SIGKILL | 6 s after the kill | 14 s after the kill |
 
 On the generator, each emqtt-bench process takes about 560 MB to start, plus about 60 KB per gateway.
+
+## Rented run, 2026-12-25
+
+Two OVH b3-32 (8 vCPU, 30 GB, Gravelines, Debian 13), one server and one generator, nats-server 2.15.4. "Capped" is the same server with nats-server confined to 4 CPUs and 15 GB (`CPUS=0-3 MEM=15G`), a stand-in for a b3-16 that is slightly optimistic: the kernel's network work still used all 8 cores.
+
+| | Gateways | nats-server memory | nats-server CPU, peak | Server machine CPU, peak | All back after SIGKILL |
+|---|---|---|---|---|---|
+| Plain | 50,000 | 2.6 GB | 4.2 cores | 34 % | 35 s |
+| Plain | 80,000 | 5.0 GB | 5.8 cores | 46 % | 36 s |
+| Plain, capped | 80,000 | 4.9 GB | 3.4 cores | 35 % | 39 s |
+| TLS (`STORM=clients`, 5,000/s) | 50,000 | 3.0–3.4 GB | 5.0 cores | 54 % | 30 s |
+| TLS, capped | 50,000 | 4.3 GB | 3.4 cores | 44 % | 49,960 in about 45 s; 40 closed during the handshake and never retried |
+
+- About 50–70 KB of nats-server memory per gateway. The ramp ran at 1,000 new connections a second with no failure.
+- The generator reached 100 % CPU in every storm, so the storm times are partly the generator's.
+- Things the tools needed that real gateways do not:
+  - emqtt-bench 0.6.4 crashes a TLS client that reconnects (`badmatch {error,einval}` in `ssl:emulated_options`) and never restarts it: use `STORM=clients` for TLS.
+  - Its TLS clients take about 300 KB each (18.5 GB at 50,000), so 80,000 over TLS needs two generators.
+  - Past about 64,000 gateways, the generator needs a second source address: `ADDR6`, `GEN6` and `GEN4`. Without `GEN4`, the IPv4 gateways ran out of ports after the crash.
+  - OVH declares the instances' IPv6 `/64` on-link but forwards only through its gateway, so each machine needs `ip -6 route replace <other>/128 via <gateway>` before IPv6 works between them.
