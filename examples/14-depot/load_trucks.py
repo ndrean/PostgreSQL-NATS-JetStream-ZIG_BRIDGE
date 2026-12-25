@@ -16,7 +16,10 @@ live in their own table so that a reload of the chargers never touches them.
 
 A shipment's cold-chain decisions: its `target` and `max_temp` (°C), and the reasons given for a
 silent probe, one per outage (`silent_since` is the probe's last reading). A reason is never
-empty, and once given it cannot be changed: PostgreSQL refuses both, whoever writes.
+empty, and once given it cannot be changed: PostgreSQL refuses both, whoever writes. Its author,
+`acked_by`, is the writer's principal, never a value from the page; a writer may neither sign as
+someone else nor withdraw a reason, its own included. Only an administrator may tombstone one.
+`test_acks.py` checks these rules in a scratch database.
 
 All public, and writable from the edge. Run it again at any time: the tables and their
 publication are checked, a truck already there keeps its plan, and places are kept.
@@ -76,12 +79,14 @@ CREATE TABLE IF NOT EXISTS public.sensor_acks (
   updated_at    timestamptz NOT NULL DEFAULT now(),
   deleted_at    timestamptz
 );
+-- Who gave the reason: the writer's principal, set by sensor_acks_author, never the page's data.
+ALTER TABLE public.sensor_acks ADD COLUMN IF NOT EXISTS acked_by text;
 
--- A reason given is history: only its tombstone may change (the nightly cleaner, the sweeper).
+-- A reason given is history: only its tombstone may change, and only by an administrator.
 CREATE OR REPLACE FUNCTION public.sensor_acks_kept() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-  IF (NEW.shipment_id, NEW.sensor_id, NEW.silent_since, NEW.reason, NEW.acked_at)
-     IS DISTINCT FROM (OLD.shipment_id, OLD.sensor_id, OLD.silent_since, OLD.reason, OLD.acked_at) THEN
+  IF (NEW.shipment_id, NEW.sensor_id, NEW.silent_since, NEW.reason, NEW.acked_at, NEW.acked_by)
+     IS DISTINCT FROM (OLD.shipment_id, OLD.sensor_id, OLD.silent_since, OLD.reason, OLD.acked_at, OLD.acked_by) THEN
     RAISE EXCEPTION 'a reason given for a silent probe cannot be changed';
   END IF;
   RETURN NEW;
@@ -89,6 +94,29 @@ END $$;
 DROP TRIGGER IF EXISTS sensor_acks_kept ON public.sensor_acks;
 CREATE TRIGGER sensor_acks_kept BEFORE UPDATE ON public.sensor_acks
   FOR EACH ROW EXECUTE FUNCTION public.sensor_acks_kept();
+
+-- A write through the bridge carries zb.principal, taken from the mutation subject that NATS pins
+-- to the writer's JWT name: the author is stamped from it, a different author is refused, and
+-- nothing a writer sends may change an acknowledgement afterwards, its own included (a driver
+-- cannot retract one; a client delete is an UPDATE of deleted_at). An administrator in psql has no
+-- principal and may tombstone one. The sweeper's reaping is a DELETE, which this does not see.
+-- 42501 is a permanent refusal for the bridge: the page gets its verdict at once.
+CREATE OR REPLACE FUNCTION public.sensor_acks_author() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE p text := nullif(current_setting('zb.principal', true), '');
+BEGIN
+  IF p IS NULL THEN RETURN NEW; END IF;
+  IF TG_OP = 'UPDATE' THEN
+    RAISE EXCEPTION 'an acknowledgement cannot be changed or withdrawn' USING ERRCODE = '42501';
+  END IF;
+  IF NEW.acked_by IS NOT NULL AND NEW.acked_by <> p THEN
+    RAISE EXCEPTION 'an acknowledgement is signed by its writer, not %', NEW.acked_by USING ERRCODE = '42501';
+  END IF;
+  NEW.acked_by := p;
+  RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS sensor_acks_author ON public.sensor_acks;
+CREATE TRIGGER sensor_acks_author BEFORE INSERT OR UPDATE ON public.sensor_acks
+  FOR EACH ROW EXECUTE FUNCTION public.sensor_acks_author();
 """
 
 
