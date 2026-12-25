@@ -33,9 +33,9 @@ start)
     echo 'server_name: storm'
     echo 'max_connections: 200000'
     if [ "$2" = tls ]; then
-      printf 'mqtt {\n  port: 8883\n  tls {\n    cert_file: "%s/tls.crt"\n    key_file: "%s/tls.key"\n  }\n}\n' "$D" "$D"
+      printf 'mqtt {\n  host: "::"\n  port: 8883\n  tls {\n    cert_file: "%s/tls.crt"\n    key_file: "%s/tls.key"\n  }\n}\n' "$D" "$D"
     else
-      printf 'mqtt {\n  port: 1883\n}\n'
+      printf 'mqtt {\n  host: "::"\n  port: 1883\n}\n'
     fi
   } > "$D/run.conf"
   systemd-run -q --unit storm-nats --collect -p LimitNOFILE=4000000 ${CPUS:+-p AllowedCPUs=$CPUS} ${MEM:+-p MemoryMax=$MEM} \
