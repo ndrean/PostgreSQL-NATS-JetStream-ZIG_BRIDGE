@@ -123,6 +123,9 @@ const usage =
     \\                        once, so clients re-seed instead of resuming past the hole
     \\  ZB_INGRESS_LANES      parallel mutation listeners, each with its own PG writer and
     \\                        NATS connection (default: 1, max 8)
+    \\  NATS_REPLICAS         copies JetStream keeps of every stream, bucket and object store
+    \\                        (default: 1; 3 in a three-member cluster). Streams that exist are
+    \\                        changed at boot; set it on admission too
     \\
     \\  Enrollment (GET /enroll, GET /renew) — on only when these two and DATABASE_WRITER_URL
     \\                        are set; `--init-nats operator` writes them:

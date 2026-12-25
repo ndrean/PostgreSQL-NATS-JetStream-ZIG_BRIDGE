@@ -20,6 +20,7 @@
 //! The bridge never writes the bucket; it creates it if missing (TTL from
 //! FLEET_TTL_SECONDS) and reads it.
 const std = @import("std");
+const replicas = @import("replicas.zig");
 const nats = @import("nats");
 const nats_endpoint = @import("nats_endpoint.zig");
 const config = @import("config.zig");
@@ -452,6 +453,7 @@ pub const FleetMonitor = struct {
         const kv = km.openBucket(self.topo.kv_live) catch |err| switch (err) {
             error.BucketNotFound, error.StreamNotFound => return km.createBucket(.{
                 .bucket = self.topo.kv_live,
+                .replicas = replicas.count,
                 .history = 1,
                 .ttl = .fromNanoseconds(@intCast(self.ttl_seconds * std.time.ns_per_s)),
             }),

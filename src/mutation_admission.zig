@@ -2,6 +2,7 @@
 //! Only this service publishes the private, one-subject-per-principal queue. The
 //! storage server replies directly to the client's original inbox: no synthetic ack.
 const std = @import("std");
+const replicas = @import("replicas.zig");
 const builtin = @import("builtin");
 const nats = @import("nats");
 const Conf = @import("config.zig");
@@ -128,6 +129,7 @@ fn desiredStream(a: std.mem.Allocator, topo: *const topology.Topology, limits: L
     subjects[0] = try std.fmt.allocPrint(a, "$ZB.{s}.>", .{topo.subject_mutations_prefix});
     return .{
         .name = topo.stream_mutations,
+        .num_replicas = replicas.count,
         .subjects = subjects,
         .retention = .workqueue,
         .max_age = 0, // Accepted writes remain until processed; capacity is bounded separately.
@@ -152,6 +154,7 @@ fn ensureErrors(js: nats.JetStream, a: std.mem.Allocator, topo: *const topology.
     const subject = try std.fmt.allocPrint(a, "{s}.>", .{topo.mutation_error_prefix});
     defer a.free(subject);
     var created = try js.addStream(.{
+        .num_replicas = replicas.count,
         .name = name,
         .subjects = &.{subject},
         .max_bytes = 64 << 20,
@@ -445,6 +448,10 @@ fn optionalEnv(init: *const std.process.Init, key: []const u8) ?[]const u8 {
 }
 
 pub fn run(init: *const std.process.Init) u8 {
+    replicas.load(init) catch {
+        log.err("NATS_REPLICAS must be a number from 1 to {d} (3 in a three-member cluster)", .{replicas.max});
+        return 2;
+    };
     var gpa: std.heap.DebugAllocator(.{}) = .init;
     defer if (builtin.mode == .debug) {
         _ = gpa.deinit();

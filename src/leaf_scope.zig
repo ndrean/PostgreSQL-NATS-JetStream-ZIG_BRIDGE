@@ -1,6 +1,7 @@
 //! Restricted leaves use a reserved, two-token principal: <leaf>.<device>.
 //! The leaf id is an explicitly registered namespace, never a hub principal.
 const std = @import("std");
+const replicas = @import("replicas.zig");
 
 pub fn token(value: []const u8) bool {
     if (value.len == 0 or value.len > 128) return false;
@@ -83,6 +84,7 @@ pub fn ensureProjections(a: std.mem.Allocator, conn: *nats.Connection, topo: *co
         const config = .{
             .name = name,
             .storage = "file",
+            .num_replicas = replicas.count,
             .allow_direct = true,
             .mirror_direct = false,
             .max_bytes = @as(i64, 64 << 20),

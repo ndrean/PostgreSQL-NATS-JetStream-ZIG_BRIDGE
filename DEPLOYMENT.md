@@ -182,6 +182,8 @@ The preferred topology is the daemon colocated with the NATS server over TLS (as
 
 **Multiple instances**: possible, not recommended yet; see [Running the Bridge](#running-the-bridge).
 
+**A NATS cluster**: three nats-servers joined by routes, so that the hub survives the loss of one. Set `NATS_REPLICAS=3` for the bridge and for admission: every stream, KV bucket and object store then keeps three copies, and the streams that already exist are changed at the bridge's next boot. With `NATS_REPLICAS` above the cluster's size, or on a lone server, the bridge refuses to start. Each member's `cluster` block needs `no_advertise: true`, so that enrolled clients keep the server list they were given. Tested by `scripts/scenarios/stream_replicas.py`.
+
 ## A standby for the reads
 
 You can use a dedicated Postgres standby replica for all the reads as ZeBridge uses separate reader and writer roles. Point `DATABASE_READER_URL` at the standby and `DATABASE_WRITER_URL` at the primary: the slot and every read stay on the standby, and the bridge's few writes go to the primary. The standby needs PostgreSQL 16+, `wal_level=logical` and `hot_standby_feedback=on` (the bridge warns when it is off). Tested by `scripts/scenarios/standby.py`.
