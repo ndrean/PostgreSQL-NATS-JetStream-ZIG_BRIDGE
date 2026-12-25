@@ -53,9 +53,9 @@ def claims(jwt: str) -> dict:
 class Gateway:
     """One MQTT session that stays open, as a gateway's does, and says when the server closes it."""
 
-    def __init__(self, jwt: str, name: str):
+    def __init__(self, jwt: str, name: str, port: int = MQTT):
         import paho.mqtt.client as mqtt
-        self.connected, self.closed = None, False
+        self.connected, self.closed, self.port = None, False, port
         self.c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=f"{name}-{int(time.time() * 1000)}")
         self.c.username_pw_set(name, jwt)
         self.c.on_connect = lambda cl, u, f, rc, p=None: setattr(self, "connected", not rc.is_failure)
@@ -64,7 +64,7 @@ class Gateway:
 
     def open(self) -> bool:
         try:
-            self.c.connect("127.0.0.1", MQTT, 30)
+            self.c.connect("127.0.0.1", self.port, 30)
         except Exception:
             return False
         self.c.loop_start()
