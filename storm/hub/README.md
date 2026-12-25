@@ -37,3 +37,20 @@ On the scratch VPS (2 vCPU, 3.8 GB, Ubuntu 26.04, `EB_DIST=ubuntu24.04`), as bot
 | Markers (60, each to 149 apps) | every app got them; longest gap per app median 7.7 s, slowest 12.7 s |
 
 On the generator, an app takes about 9 MB (the Python process, 60 apps each): a 30 GB generator holds about 2,000 apps beside 50,000 plain gateways.
+
+## Rented run, 2026-12-25
+
+OVH Gravelines, Debian 13: the hub on a b3-32 (8 vCPU, 30 GB), bridge 0.3.7, PostgreSQL 17, nats-server 2.15.4; generators a b3-32 (2,200 apps and 50,000 gateways) and a b3-64 (5,000 apps). `APPS=2200 APPS2=5000 GATEWAYS=50000 SETTLE=180 MARKERS=240 KILL_AFTER=30 KILLS=2`.
+
+| Step | Result |
+| --- | --- |
+| Enrollment, 7,200 apps (two generators, 32 in parallel each) | 204 s, 0 failed; bridge ≤ 35 % of a core, PostgreSQL ≤ 55 % |
+| 50,000 gateways | connected in 59 s; nats-server 3.15 GB |
+| 7,200 apps, cold | all synced (median 8–14 s); 718 Mbit/s out of the hub for ~20 s; nats-server ~5.8 GB (~0.37 MB per app) |
+| SIGKILL nats-server, 57,204 connected | all back 36 s after it answered |
+| Second SIGKILL, 11 s later | all back 23 s after it answered |
+| Markers through admission, PostgreSQL and the bridge | every app got them; longest gap per app at most 32 s over both crashes |
+
+The hub's machine peaked at 62 % CPU and 9.3 GB; nats-server at 7.0 GB, no slow consumers; the bridge at 263 MB. `CDC_PUBLIC` held 7,200 consumers before, between and after both crashes: a hub crash creates no new consumers (the apps keep theirs, JetStream restores them), so `default_max_consumers` is reached by a mass app restart, not by a hub crash. The b3-64 generator peaked at 60 of 61 GB (its marker writer wrote 142 of 240), so the apps' tail latencies are partly the generator's.
+
+An app takes ~10.5 MB on a generator (the Python process): about 2,200 apps beside 50,000 gateways on a b3-32, 5,000 on a b3-64.
