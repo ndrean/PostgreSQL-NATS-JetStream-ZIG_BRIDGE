@@ -5,6 +5,7 @@
 #   ansible-playbook upgrade.yml --ask-vault-pass --check --diff
 #   ansible-playbook upgrade.yml --ask-vault-pass
 #   ansible-playbook upgrade.yml --ask-vault-pass -e zb_version=0.1.0   # another release
+#   ansible-playbook upgrade.yml --ask-vault-pass -e zb_operator_store=~/keys/hub.operator.store
 #
 # The version is build.zig.zon's unless given. The packages are checked against
 # SHA256SUMS here, copied to the server, and installed (apt adds libpq5 and libzstd1).
@@ -15,6 +16,12 @@
 #
 # The first switch restarts each service twice, a few seconds apart: once for its new
 # unit, once for its new binary. Clients reconnect by themselves.
+#
+# A release whose client grants changed leaves the account's older than the bridge
+# (bridge --init-nats --check). Given zb_operator_store, the path of operator.store on THIS
+# machine, the play re-signs the account with it (read here, sent on standard input, never
+# written on the server) and reloads nats-server, which keeps every connection. Without it,
+# the play stops and says what to run.
 - name: ZeBridge from the release packages
   hosts: zebridge
   become: true
@@ -147,6 +154,33 @@
       loop_control:
         label: "{{ item.stdout | default(item.item) }}"
       when: not ansible_check_mode
+
+    - name: The account's grants against the new bridge
+      ansible.builtin.command: "{{ zb_bin }}/bridge --init-nats --check --dir /etc/zebridge"
+      register: zb_grants
+      changed_when: false
+      failed_when: zb_grants.rc not in [0, 3]
+      when: not ansible_check_mode
+
+    - name: Older grants and no store given
+      ansible.builtin.fail:
+        msg: >-
+          {{ zb_grants.stdout }} — run this play again with -e zb_operator_store=<operator.store on this machine>,
+          or by hand: bridge --init-nats --update --dir /etc/zebridge --store - < operator.store, then systemctl reload nats
+      when: not ansible_check_mode and zb_grants.rc == 3 and zb_operator_store is not defined
+
+    - name: Older grants, re-signed with the store from this machine
+      ansible.builtin.command:
+        argv: ["{{ zb_bin }}/bridge", "--init-nats", "--update", "--dir", "/etc/zebridge", "--store", "-"]
+        stdin: "{{ lookup('file', zb_operator_store) }}"
+      no_log: true   # the operator's seed travels on standard input
+      when: not ansible_check_mode and zb_grants.rc == 3 and zb_operator_store is defined
+
+    - name: nats-server reloads the new grants (connections kept)
+      ansible.builtin.systemd:
+        name: nats
+        state: reloaded
+      when: not ansible_check_mode and zb_grants.rc == 3 and zb_operator_store is defined
 
     - name: Every service running
       ansible.builtin.command: "systemctl is-active {{ zb_services | join(' ') }}"

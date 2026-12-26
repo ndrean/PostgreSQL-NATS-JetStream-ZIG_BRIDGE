@@ -66,6 +66,8 @@ The reference for running ZeBridge: the CLI, the doctor (`--diagnose`), what nee
       [--dir DIR]             …the directory holding nats-server.conf (default ./zb-nats)
       [--store PATH]          …the offline seeds (default DIR/operator.store; - reads standard input)
       [--js-domain NAME]      …add a domain to a running stack that has none (a first leaf); enrolled devices keep working (see Adding a leaf node)
+  --init-nats --check         Are the account's grants this bridge's? Exit 0 yes, 3 stale
+      [--dir DIR]             (run --update after an upgrade), 1 unreadable. Needs no store
 
   --init-nats --rotate-client-key  Replace the client signing key (ZB_SIGNING_SEED leaked):
                               after a NATS reload, every client JWT the old key signed is

@@ -182,7 +182,7 @@ The preferred topology is the daemon colocated with the NATS server over TLS (as
 
 **Multiple instances**: possible, not recommended yet; see [Running the Bridge](#running-the-bridge).
 
-**A NATS cluster**: three nats-servers joined by routes, so that the hub survives the loss of one. Set `NATS_REPLICAS=3` for the bridge and for admission: every stream, KV bucket and object store then keeps three copies, and the streams that already exist are changed at the bridge's next boot. With `NATS_REPLICAS` above the cluster's size, or on a lone server, the bridge refuses to start. List the three members in `NATS_URL` (the local one first) and in `ENROLL_NATS_URL`, comma-separated: the bridge, admission and the clients then move to another member when theirs is lost. Each member's `cluster` block needs `no_advertise: true`, so that enrolled clients keep the server list they were given. Run a bridge, admission and the sweeper on two members with the same units: the second bridge exits while the first holds the replication slot, and `Restart=on-failure` starts it again until the slot is free. After a power loss, PostgreSQL frees the slot once `wal_sender_timeout` has passed: set it to `30s` (the default 60 s; 300 s is common), and the standby bridge takes over in about 35 s. The standby sweeper takes the sweeper lock about a minute after the other machine dies, through the keepalives the init SQL sets on the writer role (`storm/cluster/sweeper_handover.sh`). `storm/cluster/` holds a rehearsal kit for three machines. Tested by `scripts/scenarios/stream_replicas.py`.
+**A NATS cluster**: three nats-servers joined by routes, so that the hub survives the loss of one. Set `NATS_REPLICAS=3` for the bridge and for admission: every stream, KV bucket and object store then keeps three copies, and the streams that already exist are changed at the bridge's next boot. With `NATS_REPLICAS` above the cluster's size, or on a lone server, the bridge refuses to start. List the three members in `NATS_URL` (the local one first) and in `ENROLL_NATS_URL`, comma-separated: the bridge, admission and the clients then move to another member when theirs is lost. Each member's `cluster` block needs `no_advertise: true`, so that enrolled clients keep the server list they were given. Run a bridge, admission and the sweeper on two members with the same units: the second bridge exits while the first holds the replication slot, and `Restart=on-failure` starts it again until the slot is free. After a power loss, PostgreSQL frees the slot once `wal_sender_timeout` has passed: the init SQL sets it to 30 s on the reader role (a role's setting wins over `postgresql.conf`), so the standby bridge takes over in about 35 s. The standby sweeper takes the sweeper lock about a minute after the other machine dies, through the keepalives the init SQL sets on the writer role (`storm/cluster/sweeper_handover.sh`). `storm/cluster/` holds a rehearsal kit for three machines. Tested by `scripts/scenarios/stream_replicas.py`.
 
 ## A standby for the reads
 
@@ -262,7 +262,7 @@ The whole procedure is also automated, for a Debian server behind Cloudflare: [d
   max_replication_slots = 10   # also the most bridge instances you can run
   max_wal_senders = 10
   max_slot_wal_keep_size = 10GB
-  wal_sender_timeout = 300s
+  wal_sender_timeout = 300s    # the bridge's reader role has its own 30s (init SQL)
   ```
 
 - `nats-server`, and the `bridge` binary. On Debian 12+ or Ubuntu 22.04+, `sudo apt install zebridge` from the project's APT repository installs it with what it needs ([DISTRIBUTION, Linux packages](DISTRIBUTION.md#linux-packages)). Otherwise build it (`zig build -Doptimize=ReleaseFast`, then `zig-out/bin/bridge`), with `libpq` and `zstd` installed on the host. The DBA needs only this binary and `psql`: the init SQL is inside it. From a Mac, `deploy/build-linux.sh` builds the Linux `bridge`, `bridge_sweeper` and `libzbcore.so` in a Debian container (x86_64 by default, `aarch64` for an ARM server); they run on Debian 12+ and Ubuntu 22.04+.
@@ -596,7 +596,7 @@ Two settings in `.env.bridge` bound each tenant's readings stream; a full stream
 
 **The credentials, process by process**: [AUTHENTICATION.md, Services and sensors](AUTHENTICATION.md#services-and-sensors).
 
-**After a grammar change** (a new bridge version that adds a table or a subject), the templates must follow. Bring `operator.store` back and run:
+**After a grammar change** (a new bridge version that adds a table or a subject), the templates must follow. `bridge --init-nats --check --dir /etc/zebridge` says whether they do (exit 0 yes, 3 no), and so does `bridge --diagnose` when `NATS_ACCOUNT_CONF` names the conf. A client meanwhile logs the refused reads as timeouts. `deploy/ansible/upgrade.yml` runs the check, and re-signs when given the store from your machine (`-e zb_operator_store=PATH`: sent on standard input, never written on the server). By hand, bring `operator.store` back and run:
 
 ```sh
 bridge --init-nats --update --dir /etc/zebridge --store /path/to/operator.store

@@ -698,6 +698,8 @@ pub fn run(
     var update = false;
     // `--rotate-client-key`: the same re-signing, with a new client signing key.
     var rotate_client = false;
+    // `--check`: are the account's grants this bridge's? Exit 0 yes, 3 stale (--update), 1 unreadable.
+    var check = false;
     var store_path: ?[]const u8 = null;
     // `--dir DIR` (§10kd): where the files live on THEIR host — written there, and the
     // absolute paths inside them (JetStream's store_dir, NATS_CREDS) point there. Run
@@ -718,6 +720,8 @@ pub fn run(
                 force = true;
             } else if (std.mem.eql(u8, arg, "--update")) {
                 update = true;
+            } else if (std.mem.eql(u8, arg, "--check")) {
+                check = true;
             } else if (std.mem.eql(u8, arg, "--rotate-client-key")) {
                 rotate_client = true;
             } else if (std.mem.eql(u8, arg, "--store")) {
@@ -740,6 +744,25 @@ pub fn run(
                 mode = m;
             } else return usageErr("unknown argument");
         }
+    }
+    if (check) {
+        const conf_path = std.Io.Dir.path.join(a, &.{ dir, "nats-server.conf" }) catch return 1;
+        const conf = std.Io.Dir.cwd().readFileAlloc(io, conf_path, a, .limited(1 << 20)) catch {
+            out("🔴 cannot read {s}\n", .{conf_path});
+            return 1;
+        };
+        switch (grantsState(a, conf)) {
+            .current => out("✅ {s}: the account's grants are this bridge's\n", .{conf_path}),
+            .stale => {
+                out("🔴 {s}: the account's grants are older than this bridge — clients miss some reads; run bridge --init-nats --update --dir {s} --store <operator.store>, then reload nats-server\n", .{ conf_path, dir });
+                return 3;
+            },
+            .unreadable => {
+                out("🔴 {s}: no ZEBRIDGE account JWT could be read\n", .{conf_path});
+                return 1;
+            },
+        }
+        return 0;
     }
     if (rotate_client) {
         if (update) return usageErr("--rotate-client-key and --update are two runs: update first");
@@ -792,7 +815,7 @@ pub fn run(
 }
 
 fn usageErr(msg: []const u8) u8 {
-    out("🔴 {s}\n  bridge --init-nats [dev|operator] [--dir DIR] [--port N] [--http-port N] [--ws-port N] [--js-domain NAME] [--force]\n  bridge --init-nats --update [--dir DIR] [--store PATH] [--js-domain NAME]\n", .{msg});
+    out("🔴 {s}\n  bridge --init-nats [dev|operator] [--dir DIR] [--port N] [--http-port N] [--ws-port N] [--js-domain NAME] [--force]\n  bridge --init-nats --update [--dir DIR] [--store PATH] [--js-domain NAME]\n  bridge --init-nats --check [--dir DIR]\n", .{msg});
     return 1;
 }
 
@@ -929,11 +952,27 @@ fn accountJwt(
     keys: SigningKeys,
     revocations: []const u8,
 ) ![]const u8 {
+    const claims = try accountClaims(a, topo, js_domain, now, op_pub, acct_pub, keys, revocations);
+    return jwt_mint.signClaims(a, op_seed_kp, claims, "__JTI__");
+}
+
+/// The account's claims, unsigned: what `accountJwt` signs, and what `grantsState` compares a
+/// conf's account with, which needs no store (public keys only).
+fn accountClaims(
+    a: std.mem.Allocator,
+    topo: *const topology_mod.Topology,
+    js_domain: ?[]const u8,
+    now: i64,
+    op_pub: []const u8,
+    acct_pub: []const u8,
+    keys: SigningKeys,
+    revocations: []const u8,
+) ![]const u8 {
     const allows = try roleAllowsFor(a, topo, .client, js_domain);
     const answers = try roleAllowsFor(a, topo, .responder, js_domain);
     const archives = try roleAllowsFor(a, topo, .archiver, js_domain);
     const senses = try roleAllowsFor(a, topo, .sensor, js_domain);
-    const acct_claims = try std.fmt.allocPrint(
+    return std.fmt.allocPrint(
         a,
         "{{\"jti\":\"__JTI__\",\"iat\":{d},\"iss\":\"{s}\",\"name\":\"ZEBRIDGE\",\"sub\":\"{s}\",\"nats\":{{" ++
             "\"limits\":{{\"subs\":-1,\"data\":-1,\"payload\":-1,\"imports\":-1,\"exports\":-1,\"wildcards\":true," ++
@@ -957,7 +996,67 @@ fn accountJwt(
             "\"default_permissions\":{{\"pub\":{{}},\"sub\":{{}}}},\"authorization\":{{}},{s}\"type\":\"account\",\"version\":2}}}}",
         .{ now, op_pub, acct_pub, keys.client, allows.pub_json, allows.sub_json, keys.responder, answers.pub_json, answers.sub_json, keys.service, keys.archiver, archives.pub_json, archives.sub_json, keys.sensor, senses.pub_json, revocations },
     );
-    return jwt_mint.signClaims(a, op_seed_kp, acct_claims, "__JTI__");
+}
+
+pub const GrantsState = enum { current, stale, unreadable };
+
+/// Are the grants of the ZEBRIDGE account in `conf` (a nats-server.conf) the ones this bridge
+/// would sign? Stale after an upgrade whose grammar or roles changed: clients then miss a grant
+/// (a read refused looks like a timeout to them), and `--init-nats --update` fixes it. Reads the
+/// conf only: the signing keys' public halves, the domain and the revocations are all in it.
+pub fn grantsState(a: std.mem.Allocator, conf: []const u8) GrantsState {
+    // the account JWTs of the resolver preload: `A…: eyJ…`; ours is the one named ZEBRIDGE
+    var i: usize = 0;
+    const claims = while (std.mem.findPos(u8, conf, i, ": ey")) |at| {
+        const start = at + 2;
+        var end = start;
+        while (end < conf.len and (std.ascii.isAlphanumeric(conf[end]) or conf[end] == '.' or conf[end] == '_' or conf[end] == '-')) end += 1;
+        i = end;
+        const cl = jwtClaims(a, conf[start..end]) orelse continue;
+        if (std.mem.find(u8, cl, "\"name\":\"ZEBRIDGE\"") != null and std.mem.find(u8, cl, "\"type\":\"account\"") != null) break cl;
+    } else return .unreadable;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, claims, .{}) catch return .unreadable;
+    if (parsed != .object) return .unreadable;
+    const str = struct {
+        fn of(o: std.json.ObjectMap, k: []const u8) ?[]const u8 {
+            const v = o.get(k) orelse return null;
+            return if (v == .string) v.string else null;
+        }
+    };
+    const op_pub = str.of(parsed.object, "iss") orelse return .unreadable;
+    const acct_pub = str.of(parsed.object, "sub") orelse return .unreadable;
+    const nats_v = parsed.object.get("nats") orelse return .unreadable;
+    if (nats_v != .object) return .unreadable;
+    const sks = nats_v.object.get("signing_keys") orelse return .stale;
+    if (sks != .array) return .unreadable;
+    var keys: [5]?[]const u8 = @splat(null);
+    const roles = [_][]const u8{ "client", "responder", "service", "archiver", "sensor" };
+    for (sks.array.items) |sk| {
+        if (sk != .object) continue;
+        const role = str.of(sk.object, "role") orelse continue;
+        for (roles, 0..) |r, n| if (std.mem.eql(u8, r, role)) {
+            keys[n] = str.of(sk.object, "key");
+        };
+    }
+    // a store from before a role: its account lacks the key, which only an update adds
+    for (keys) |k| if (k == null) return .stale;
+    const owned = topology_mod.loadEmbedded(a) catch return .unreadable;
+    const want = accountClaims(a, &owned.topology, confDomain(conf), 0, op_pub, acct_pub, .{
+        .client = keys[0].?, .responder = keys[1].?, .service = keys[2].?, .archiver = keys[3].?, .sensor = keys[4].?,
+    }, revocationsOf(claims)) catch return .unreadable;
+    return if (std.mem.eql(u8, grantsOf(claims), grantsOf(want))) .current else .stale;
+}
+
+/// The JetStream domain a conf names (`  domain: NAME` in its jetstream block), or null.
+fn confDomain(conf: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, conf, '\n');
+    while (lines.next()) |line| {
+        const t = std.mem.trim(u8, line, " \t\r");
+        if (!std.mem.startsWith(u8, t, "domain:")) continue;
+        const v = std.mem.trim(u8, t["domain:".len..], " \t\"");
+        if (v.len > 0) return v;
+    }
+    return null;
 }
 
 fn runOperator(
@@ -1538,6 +1637,46 @@ fn revocationsOf(claims: []const u8) []const u8 {
 fn grantsOf(claims: []const u8) []const u8 {
     const start = std.mem.find(u8, claims, "\"signing_keys\"") orelse return claims;
     return claims[start..];
+}
+
+test "--check: current grants pass; a missing grant, a domain left out, a role's key missing are stale" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const owned = try topology_mod.loadEmbedded(aa);
+    const io = std.testing.io;
+    const op = try genKey(io, .operator);
+    const acct = try genKey(io, .account);
+    const sk = try genKey(io, .account);
+    var op_skp = try nats.nkeys.SeedKeyPair.fromSeed(op.seed());
+    defer op_skp.wipe();
+    const keys: SigningKeys = .{ .client = sk.public(), .responder = sk.public(), .service = sk.public(), .archiver = sk.public(), .sensor = sk.public() };
+    const revoked = "\"revocations\":{\"UABC\":1700000000},";
+    const T = struct {
+        fn conf(x: std.mem.Allocator, acct_pub: []const u8, jwt: []const u8, domain: []const u8) ![]const u8 {
+            return std.fmt.allocPrint(x, "resolver_preload: {{\n  // Account \"ZEBRIDGE\"\n  {s}: {s}\n}}\njetstream {{\n  store_dir: \"x\"\n{s}}}\n", .{ acct_pub, jwt, domain });
+        }
+    };
+
+    const now = try accountJwt(aa, &owned.topology, null, 1, &op_skp, op.public(), acct.public(), keys, revoked);
+    try std.testing.expectEqual(GrantsState.current, grantsState(aa, try T.conf(aa, acct.public(), now, "")));
+    const hub = try accountJwt(aa, &owned.topology, "hub", 1, &op_skp, op.public(), acct.public(), keys, "");
+    try std.testing.expectEqual(GrantsState.current, grantsState(aa, try T.conf(aa, acct.public(), hub, "  domain: hub\n")));
+    // the conf names a domain its grants were signed without
+    try std.testing.expectEqual(GrantsState.stale, grantsState(aa, try T.conf(aa, acct.public(), now, "  domain: hub\n")));
+
+    // an older bridge's grants: one client grant fewer
+    const claims = try accountClaims(aa, &owned.topology, null, 1, op.public(), acct.public(), keys, revoked);
+    const cut = std.mem.find(u8, claims, "\"$JS.API.DIRECT.GET.CDC_PUBLIC\",").?;
+    const older = try std.mem.concat(aa, u8, &.{ claims[0..cut], claims[cut + "\"$JS.API.DIRECT.GET.CDC_PUBLIC\",".len ..] });
+    const older_jwt = try jwt_mint.signClaims(aa, &op_skp, older, "__JTI__");
+    try std.testing.expectEqual(GrantsState.stale, grantsState(aa, try T.conf(aa, acct.public(), older_jwt, "")));
+
+    // an account from before the sensor role
+    const no_sensor = try std.mem.replaceOwned(u8, aa, claims, "\"role\":\"sensor\"", "\"role\":\"retired\"");
+    try std.testing.expectEqual(GrantsState.stale, grantsState(aa, try T.conf(aa, acct.public(), try jwt_mint.signClaims(aa, &op_skp, no_sensor, "__JTI__"), "")));
+
+    try std.testing.expectEqual(GrantsState.unreadable, grantsState(aa, "port: 4222\n"));
 }
 
 test "an update keeps the store's keys and carries the revocations over" {

@@ -33,6 +33,8 @@ pub const Inputs = struct {
     endpoint: ?Conf.Nats.Endpoint,
     topo: *const topology_mod.Topology,
     enroll: ?Http.EnrollCtx = null,
+    /// NATS_ACCOUNT_CONF: the hub's nats-server.conf, whose account grants are compared with this bridge's.
+    account_conf: ?[]const u8 = null,
 };
 
 /// Whether the environment names any way to log in: a user (from the URL), a bare nkey seed, or a
@@ -56,6 +58,24 @@ fn classifyRefusal(endpoint: Conf.Nats.Endpoint, err: anyerror) Refusal {
     return .other;
 }
 
+/// The account's grants against this bridge's (nats_init.grantsState): stale after an upgrade
+/// whose grammar changed, and then clients' reads are refused, which they see as timeouts.
+fn grantsCheck(a: std.mem.Allocator, io: std.Io, path: []const u8) usize {
+    const conf = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20)) catch |err| {
+        log.warn("⚠️ NATS_ACCOUNT_CONF {s} cannot be read ({s}): the account's grants are not checked", .{ path, @errorName(err) });
+        return 0;
+    };
+    switch (@import("nats_init.zig").grantsState(a, conf)) {
+        .current => log.info("✅ the account's client grants in {s} are this bridge's", .{path}),
+        .stale => {
+            log.err("🔴 the account's grants in {s} are older than this bridge: clients miss some reads (they log them as timeouts). Run bridge --init-nats --update --dir {s} --store <operator.store>, then reload nats-server (deploy/ansible/upgrade.yml does both when given the store).", .{ path, std.Io.Dir.path.dirname(path) orelse "." });
+            return 1;
+        },
+        .unreadable => log.warn("⚠️ {s} holds no readable ZEBRIDGE account JWT: the account's grants are not checked", .{path}),
+    }
+    return 0;
+}
+
 /// Returns the number of findings. Warnings are printed and not counted.
 pub fn run(allocator: std.mem.Allocator, io: std.Io, in: Inputs) usize {
     var arena = std.heap.ArenaAllocator.init(allocator);
@@ -71,6 +91,7 @@ pub fn run(allocator: std.mem.Allocator, io: std.Io, in: Inputs) usize {
     const running = bridgeStatus(a, io, in.bridge_port, &findings);
     findings += slotChecks(a, in.conn, in.slot_name, running);
     findings += databaseAccessChecks(in.conn);
+    if (in.account_conf) |path| findings += grantsCheck(a, io, path);
 
     const endpoint = in.endpoint orelse {
         findings += 1;
