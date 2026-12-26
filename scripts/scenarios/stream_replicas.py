@@ -11,6 +11,10 @@ cluster of three nats-servers on this machine, one JetStream domain, routes betw
   R4  NATS_REPLICAS=3 against a lone nats-server: the bridge refuses to start, and says why
       (JetStream's StreamReplicasNotSupported at the first stream it makes)
   R5  NATS_REPLICAS=nine: refused before anything is touched
+  R6  the bridge and admission are given the three servers (NATS_URL, a list) and the one they dial
+      first is killed: a write still gets its verdict and lands in PostgreSQL, its change reaches the
+      CDC stream, and both processes stay up (R6_ONE_URL=1 gives them that one server only: the
+      control, which fails)
 
 Usage:  python scripts/scenarios/stream_replicas.py
 Needs what recreate_recovery.py needs (PostgreSQL superuser at 127.0.0.1:5432, nats-server,
@@ -20,7 +24,8 @@ import asyncio, os, pathlib, subprocess, sys, tempfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import nats
-from recreate_recovery import Stack, check, port, BRIDGE
+from recreate_recovery import Stack, check, port, BRIDGE, T
+from gc_isolation import PRINCIPAL, TENANT, Writer, present, version_ago
 
 FAILS = []
 NODES = 3
@@ -57,7 +62,8 @@ class ClusterStack(Stack):
             self.spawn(f"nats{i}", ["nats-server", "-c", str(path)], dict(os.environ))
         for i in range(NODES):
             self.wait_log(f"nats{i}", "Server is ready")
-        self.url = f"nats://127.0.0.1:{clients[0]}"
+        self.urls = [f"nats://127.0.0.1:{c}" for c in clients]
+        self.url = self.urls[0]
         self.env = dict(self.env, NATS_URL=self.url)
         # JetStream needs a metadata leader before a stream can be made
         end = time.monotonic() + 60
@@ -79,6 +85,46 @@ async def replicas(stack):
         return out
     finally:
         await nc.close()
+
+
+async def cdc_messages(stack, url):
+    nc = await nats.connect(url, user_credentials=stack.bridge_creds, connect_timeout=5)
+    try:
+        return (await nc.jetstream(domain="hub").stream_info(f"CDC_{TENANT}")).state.messages
+    finally:
+        await nc.close()
+
+
+async def own_member_dies(s):
+    s.start({PRINCIPAL: TENANT})
+    s.create_table({TENANT: 1}, "r6-")
+    one = os.environ.get("R6_ONE_URL") == "1"
+    s.env = dict(s.env, NATS_REPLICAS="3", MUTATION_ADMISSION="1", NATS_URL=s.urls[0] if one else ",".join(s.urls))
+    s.spawn("admission", [str(BRIDGE), "--mutation-ingress"], s.env)
+    s.wait_log("admission", "mutation admission ready")
+    b = s.bridge_up()
+    s.url = s.urls[1]                      # the scenario's own connections: a member that stays
+    w = await Writer().open(s)
+    try:
+        v = await w.verdict(await w.insert("r6-before", version_ago(s, "2 seconds")), timeout=30)
+        ok("R6 before: a write is applied", (v or {}).get("status") == "accepted", f"{v}")
+        before = await cdc_messages(s, s.urls[1])
+        s.procs["nats0"].kill(); s.procs["nats0"].wait()
+        try:
+            v = await w.verdict(await w.insert("r6-after", version_ago(s, "1 second")), timeout=60)
+        except Exception as e:             # nobody took the write: admission lost its only server
+            v = {"error": f"{type(e).__name__}: {e}"}
+        ok("R6 n0 dead: a write still gets its verdict", (v or {}).get("status") == "accepted", f"{v}")
+        ok("R6 and lands in PostgreSQL", present(s, "r6-after"))
+        end = time.monotonic() + 30
+        while await cdc_messages(s, s.urls[1]) <= before and time.monotonic() < end:
+            await asyncio.sleep(1)
+        ok("R6 its change reaches the CDC stream", await cdc_messages(s, s.urls[1]) > before)
+        for label in ("admission", b):
+            text = open(s.log(label), errors="replace").read()
+            ok(f"R6 {label} is still running", s.procs[label].poll() is None and "FATAL" not in text, text[-600:])
+    finally:
+        await w.close()
 
 
 def wait_for(fn, timeout=60):
@@ -145,6 +191,13 @@ def main():
             ok(f"{label} and says why", any(e in text for e in expect), text[-600:])
     finally:
         lone.stop()
+
+    # ── R6: the member the bridge and admission dial first dies ────────────────
+    s6 = ClusterStack(tmp, "repl6", 3600, {})
+    try:
+        asyncio.run(own_member_dies(s6))
+    finally:
+        s6.stop()
 
     print(f"\n{'PASS' if not FAILS else 'FAIL: ' + ', '.join(FAILS)}")
     sys.exit(1 if FAILS else 0)
