@@ -425,6 +425,7 @@ fn runDiagnose(
     bridge_port: u16,
     nats_endpoint: ?Config.Nats.Endpoint,
     enrollment: ?http_server.Server.EnrollCtx,
+    account_conf: ?[]const u8,
 ) u8 {
     var findings: usize = 0;
     log.info("🩺 DIAGNOSE: BASE_BUF gives a {d}-byte event buffer; slot '{s}', publication '{s}'. Read-only: PostgreSQL, NATS and the bridge's port are read; nothing is created or changed.", .{ event_buf, slot_name, pub_name });
@@ -624,6 +625,7 @@ fn runDiagnose(
         .endpoint = nats_endpoint,
         .topo = topo,
         .enroll = enrollment,
+        .account_conf = account_conf,
     });
 
     if (findings == 0) {
@@ -1065,6 +1067,7 @@ pub fn main(init: std.process.Init) !void {
             parsed_args.http_port,
             Config.Nats.Endpoint.resolve(&runtime_config) catch null,
             http_srv.enroll,
+            init.minimal.environ.getPosix("NATS_ACCOUNT_CONF"),
         );
         std.process.exit(code);
     }

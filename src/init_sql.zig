@@ -255,6 +255,10 @@ test "both embedded templates name only known variables" {
     }
 }
 
+test "the reader role frees a dead machine's slot in 30 s" {
+    try std.testing.expect(std.mem.find(u8, core_template, "ALTER ROLE ${POSTGRES_READER_USER} SET wal_sender_timeout = '30s';") != null);
+}
+
 test "every zebridge_ table the init SQL creates is internal to the bridge, except the two it publishes on purpose" {
     const Preflight = @import("preflight.zig");
     // The two the bridge publishes and checks like a user table: the GC floor (every client reads it) and the

@@ -57,6 +57,11 @@ BEGIN
     ALTER ROLE ${POSTGRES_READER_USER} SET tcp_keepalives_idle = 30;
     ALTER ROLE ${POSTGRES_READER_USER} SET tcp_keepalives_interval = 10;
     ALTER ROLE ${POSTGRES_READER_USER} SET tcp_keepalives_count = 3;
+    -- The replication connection of a machine that died holds the slot until wal_sender_timeout
+    -- (PostgreSQL's default 60 s, often 300 s): no standby bridge can take it before. 30 s, set on
+    -- the role (a `user` setting since PostgreSQL 12) so it needs no server config, Supabase
+    -- included. Measured in a cluster failover: the standby held the slot 34 s after a power-off.
+    ALTER ROLE ${POSTGRES_READER_USER} SET wal_sender_timeout = '30s';
     IF true THEN
     END IF;
 END;

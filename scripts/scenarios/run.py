@@ -53,6 +53,7 @@ GROUPS = {
         "abi":           ("none",   "libzb's exported functions and connect options against libzb/abi.json: a change must bump the version hosts check"),
         "enable_scoping": ("none",  "zebridge_enable's scoping choices: a read-only tenant table enables (§10fx), a dry run changes nothing, a nullable tenant column and an unscoped table are refused, writable and public still work"),
         "diagnose_databases": ("none", "bridge --diagnose on who may connect to its database: open beside unlocked others warns, open while others are locked and a connection that outlived a revoke are findings, lock_database.sql clears both (private stack)"),
+        "grants_check":  ("none",   "the account's client grants against the bridge's: one grant short is exit 3 from --init-nats --check and a --diagnose finding; --update --store - (stdin) clears both and leaves the store file alone (scratch database, no NATS)"),
         "bridge_table_guard": ("none", "the database refuses a client write to a bridge-owned table: every zebridge_* table refuses INSERT, UPDATE, DELETE and TRUNCATE under a client principal, passes with none and as zb_sweeper, and leaves user tables and zebridge_private alone (scratch database, no bridge)"),
     },
     "live": {
