@@ -6,6 +6,7 @@
 #
 #   A=debian@1.2.3.4 B=debian@5.6.7.8 C=ubuntu@9.9.9.9 storm/cluster/fo.sh prepare
 #   A=… B=… C=… storm/cluster/fo.sh run
+# A is the member that holds the slot (and is powered off), B the standby: after a first run, swap them.
 #
 # prepare   copies the kit, builds bridge-fo on a and b from this tree, a new database on c, a new
 #           operator, the three NATS members, then the hub on a (the slot) and the standby on b
@@ -46,11 +47,11 @@ run)
   mkdir -p "$R"
   say() { echo "$(date +%H:%M:%S) $*" | tee -a "$R/summary.txt"; }
   say "enroll: $APPS apps through http://$AI:27434/enroll"
-  on "$C" "rm -rf ids run && venv/bin/python storm.py enroll codes.txt ids --bridge http://$AI:27434 --parallel 8 2>&1 | grep enrolled, | tail -1" | tee -a "$R/summary.txt"
+  on "$C" "sudo sh cluster.sh invites $APPS && sudo chown \$(id -un) codes.txt && rm -rf ids run wlogs && mkdir wlogs && venv/bin/python storm.py enroll codes.txt ids --bridge http://$AI:27434 --parallel 8 2>&1 | grep enrolled, | tail -1" | tee -a "$R/summary.txt"
   start_at=$(($(date +%s) + 10))
   on "$C" "sudo systemd-run -q --unit fo-apps --collect -p WorkingDirectory=\$PWD -p User=\$(id -un) \
     \$PWD/venv/bin/python storm.py run ids $APPS --bridge http://$AI:27434 --start-at $start_at \
-    --settle $SETTLE --markers $MARKERS --json apps.json"
+    --settle $SETTLE --markers $MARKERS --json apps.json --worker-logs \$PWD/wlogs"
   kill_at=$((start_at + SETTLE + KILL_AFTER))
   sleep $((kill_at - $(date +%s) > 0 ? kill_at - $(date +%s) : 0))
   on "$C" 'sudo sh cluster.sh status' >> "$R/summary.txt"
@@ -68,6 +69,7 @@ run)
   on "$C" "sudo journalctl -u fo-apps -o cat --since @$((start_at - 30))" > "$R/apps.log"
   grep -v '^info(' "$R/apps.log" >> "$R/summary.txt" || true
   on "$C" 'cat apps.json' > "$R/apps.json"
+  on "$C" 'tar -czf - wlogs' > "$R/wlogs.tgz"
   say "done: $R"
   ;;
 *) echo "usage: A=… B=… C=… fo.sh prepare | run" >&2; exit 2 ;;

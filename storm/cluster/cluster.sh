@@ -10,6 +10,7 @@
 #   init C A B       (a) a new operator, route password and .env.bridge whose database is on C
 #   render-sql       (a) the init SQL for .env.bridge's roles, on stdout (it holds their passwords)
 #   sql N            (c) a new database from the init SQL on stdin, storm_items, N invites into codes.txt
+#   invites N        (c) N new invites into codes.txt
 #   conf SELF IP...  this member's nats-server conf (SELF: a, b or c; IPs: a b c in that order)
 #   start [nats]     nats-server, then (without `nats`) admission, the bridge and the sweeper
 #   status           (c) who holds the slot; the stream leaders and their replicas
@@ -94,9 +95,13 @@ sql)
   pg -d $DB >/dev/null   # the init SQL, on stdin
   pg -d $DB -c "SELECT step, status FROM public.zebridge_create_publication('$PUB')" >/dev/null
   pg -d $DB -v pub=$PUB < "$D/setup.sql" >/dev/null
-  pg -d $DB -At -c "SELECT zebridge_invite('fo-' || lpad(i::text, 5, '0'), 'storm', interval '1 day')
-                    FROM generate_series(1, $N) AS i" > "$D/codes.txt"
-  echo "sql: $(wc -l < "$D/codes.txt") invites"
+  sh "$0" invites "$N"
+  ;;
+invites)
+  # fresh codes each time: a code is spent once redeemed, even by an app that then failed
+  pg -d $DB -At -c "SELECT zebridge_invite('fo-$(date +%s)-' || lpad(i::text, 5, '0'), 'storm', interval '1 day')
+                    FROM generate_series(1, ${2:?N}) AS i" > "$D/codes.txt"
+  echo "invites: $(wc -l < "$D/codes.txt")"
   ;;
 conf)
   SELF=${2:?SELF} A=${3:?A} BIP=${4:?B} C=${5:?C}
