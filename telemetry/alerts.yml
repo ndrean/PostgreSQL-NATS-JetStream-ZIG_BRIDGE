@@ -6,7 +6,12 @@
 #
 # Load:
 #   local Prometheus: rule_files: [alerts.yml] (telemetry/prometheus*.yml), plus an Alertmanager
-#   Grafana Cloud:    mimirtool rules load telemetry/alerts.yml --address=<prometheus URL> --id=<instance id> --key=<token>
+#   Grafana Cloud (the hub's stack: endpoint and instance ID as in telemetry/vps/config.alloy, without
+#   /api/prom; the key is an access-policy token with rules:read and rules:write, kept out of argv):
+#     read -s MIMIR_API_KEY && export MIMIR_API_KEY
+#     mimirtool rules diff --address=https://prometheus-prod-55-prod-gb-south-1.grafana.net --id=2500869 telemetry/alerts.yml
+#     mimirtool rules load --address=https://prometheus-prod-55-prod-gb-south-1.grafana.net --id=2500869 telemetry/alerts.yml
+#   The alerts then reach Grafana Cloud's Alertmanager: give it a contact point (mail, phone) there.
 #
 # Left out on purpose: the GC sweep's age (bridge_gc_last_sweep_timestamp_seconds is 0 when the
 # sweeper runs as its own unit, as on the hub) and the chain's age (a table that does not change
