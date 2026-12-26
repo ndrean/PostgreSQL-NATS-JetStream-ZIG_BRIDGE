@@ -107,7 +107,8 @@ const usage =
     \\  BRIDGE_BIND           telemetry bind address (default 127.0.0.1). Every
     \\                        endpoint is unauthenticated, so 0.0.0.0 exposes table
     \\                        names, lag and throughput to anything that can reach it.
-    \\  NATS_URL              nats://[user:pass@]host[:port] or tls://… (default: localhost)
+    \\  NATS_URL              nats://[user:pass@]host[:port] or tls://… (default: localhost);
+    \\                        a cluster: a comma-separated list, the local member first
     \\  NATS_BRIDGE_NKEY_SEED        NATS nkey seed
     \\  NATS_CREDS            path to a .creds file (operator/JWT mode; wins over the seed)
     \\  NATS_TLS_CA           with tls://: a PEM CA bundle (default: the system trust store)
@@ -123,6 +124,9 @@ const usage =
     \\                        once, so clients re-seed instead of resuming past the hole
     \\  ZB_INGRESS_LANES      parallel mutation listeners, each with its own PG writer and
     \\                        NATS connection (default: 1, max 8)
+    \\  NATS_REPLICAS         copies JetStream keeps of every stream, bucket and object store
+    \\                        (default: 1; 3 in a three-member cluster). Streams that exist are
+    \\                        changed at boot; set it on admission too
     \\
     \\  Enrollment (GET /enroll, GET /renew) — on only when these two and DATABASE_WRITER_URL
     \\                        are set; `--init-nats operator` writes them:

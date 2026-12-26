@@ -46,6 +46,7 @@
 //! is non-empty) before any building.
 
 const std = @import("std");
+const replicas = @import("replicas.zig");
 const config = @import("config.zig");
 const pg_conn = @import("pg_conn.zig");
 const utils = @import("utils.zig");
@@ -1871,7 +1872,7 @@ pub const GenerationProducer = struct {
         var osm = js.objectStoreManager();
         var store = osm.openStore(bucket) catch |err| blk: {
             if (err == error.StoreNotFound or err == error.StreamNotFound) {
-                break :blk try osm.createStore(.{ .store_name = bucket, .description = "ZeBridge generations (NOTES.md §1.13)" });
+                break :blk try osm.createStore(.{ .store_name = bucket, .description = "ZeBridge generations (NOTES.md §1.13)", .replicas = replicas.count });
             }
             return err;
         };
@@ -2051,7 +2052,7 @@ pub const GenerationProducer = struct {
         };
         var kv = js.kvBucket(self.topo.kv_generations) catch blk: {
             var km = js.kvManager();
-            break :blk try km.createBucket(.{ .bucket = self.topo.kv_generations, .history = 1 });
+            break :blk try km.createBucket(.{ .bucket = self.topo.kv_generations, .history = 1, .replicas = replicas.count });
         };
         defer kv.deinit();
         const key = try std.fmt.allocPrint(alloc, "{s}.{s}", .{ tenant, table });

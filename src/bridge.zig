@@ -1,5 +1,6 @@
 //! Bridge application that streams PostgreSQL CDC events to NATS JetStream using pgoutput format
 const std = @import("std");
+const replicas = @import("replicas.zig");
 const builtin = @import("builtin");
 const posix = std.posix;
 const Config = @import("config.zig");
@@ -821,6 +822,10 @@ pub fn main(init: std.process.Init) !void {
     // replace and disappears at exactly the setting that asked to see it.
     runtime_log_level = Config.getDefaultLogLevel(&init);
     log.debug("LOG_LEVEL → runtime log level: {s}", .{@tagName(runtime_log_level)});
+    replicas.load(&init) catch {
+        log.err("🔴 NATS_REPLICAS must be a number from 1 to {d} (3 in a three-member cluster)", .{replicas.max});
+        std.process.exit(2);
+    };
     // Loud on purpose, and warn-level so it survives every filter: debug logs PER
     // EVENT from the hot path (a writev per line), measured at **4x CPU per event**
     // under burst (8.5s → 35s for 2M) — a benchmark run at debug measures the logger,
@@ -1376,6 +1381,11 @@ pub fn main(init: std.process.Init) !void {
     // must not stop over them.
     reconcileReadingsStreams(allocator, &publisher, &runtime_config.topology, readingsLimits(&runtime_config)) catch |err| {
         log.err("📟 the readings streams could not be reconciled ({s}) — sensors' readings are not stored until the next boot", .{@errorName(err)});
+    };
+    reconcileReplicas(allocator, &publisher) catch |err| {
+        log.err("🔴 FATAL: streams could not be brought to NATS_REPLICAS={d} ({s}) — a lone nats-server holds one copy only; a cluster needs that many members up", .{ replicas.count, @errorName(err) });
+        should_stop.store(true, .seq_cst);
+        return err;
     };
 
     // Make publisher available to HTTP server for stream management
@@ -3034,6 +3044,7 @@ fn reconcileReadingsStreams(
         } else |_| {
             const subj = try std.fmt.allocPrint(a, "{s}.{s}.>", .{ topo.subject_readings_prefix, tenant });
             var res = try js.addStream(.{
+                .num_replicas = replicas.count,
                 .name = name,
                 .subjects = &.{subj},
                 .max_age = limits.max_age_seconds * std.time.ns_per_s,
@@ -3124,6 +3135,7 @@ fn ensureBaseTopology(
         // Compatibility mode: this is a full-subject cap, hence per table/operation,
         // not an aggregate principal quota. Production uses admission_limits above.
         var res = try js.addStream(.{
+            .num_replicas = replicas.count,
             .name = topo.stream_mutations,
             .subjects = &.{ writes, dead },
             .retention = .workqueue,
@@ -3146,6 +3158,7 @@ fn ensureBaseTopology(
         // One verdict per msg_id, and a new ban replaces the old one; `discard old`: a
         // verdict pushed out early costs an offline client one idempotent replay (§10jj).
         var res = try js.addStream(.{
+            .num_replicas = replicas.count,
             .name = topo.stream_verdicts,
             .subjects = &.{acks},
             .max_age = two_hours,
@@ -3174,13 +3187,66 @@ fn ensureBaseTopology(
             kv.deinit();
         } else |err| switch (err) {
             error.BucketNotFound, error.StreamNotFound => {
-                var kv = try km.createBucket(.{ .bucket = b.name, .history = b.history });
+                var kv = try km.createBucket(.{ .bucket = b.name, .history = b.history, .replicas = replicas.count });
                 kv.deinit();
                 log.info("🆕 created bucket {s} (history {d})", .{ b.name, b.history });
             },
             else => return err,
         }
     }
+}
+
+/// NATS_REPLICAS on the streams that already exist (replicas.zig): every stream of the
+/// account — KV buckets' and object stores' included — is brought to the wanted count, so a
+/// hub that grows from one nats-server to a three-member cluster gets its copies at the next
+/// boot. Raw JSON, not the library's types: a leaf projection has `sources` and no `subjects`
+/// (its typed info does not parse), and a config sent back must keep every field, also those
+/// the library does not model. Names are read page by page: JetStream answers at most 1,024
+/// a page, and the library's listStreamNames asserts that the first page holds them all.
+fn reconcileReplicas(allocator: std.mem.Allocator, publisher: anytype) !void {
+    const conn = publisher.conn orelse return error.NotConnected;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const api = if (publisher.config.endpoint.js_domain) |d| try std.fmt.allocPrint(a, "$JS.{s}.API", .{d}) else "$JS.API";
+    const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+    const Page = struct { total: usize = 0, streams: ?[]const []const u8 = null, @"error": ?std.json.Value = null };
+    var names: std.ArrayList([]const u8) = .empty;
+    while (true) {
+        const body = try std.fmt.allocPrint(a, "{{\"offset\":{d}}}", .{names.items.len});
+        const msg = try conn.request(try std.fmt.allocPrint(a, "{s}.STREAM.NAMES", .{api}), body, timeout);
+        defer msg.deinit();
+        const page = try std.json.parseFromSliceLeaky(Page, a, msg.data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+        if (page.@"error" != null) return error.StreamNamesRefused;
+        const got = page.streams orelse &.{};
+        try names.appendSlice(a, got);
+        if (got.len == 0 or names.items.len >= page.total) break;
+    }
+    var moved: usize = 0;
+    for (names.items) |name| {
+        const info = try conn.request(try std.fmt.allocPrint(a, "{s}.STREAM.INFO.{s}", .{ api, name }), "{}", timeout);
+        defer info.deinit();
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, info.data, .{ .allocate = .alloc_always });
+        if (parsed != .object) return error.StreamInfoRefused;
+        const cfg_value = parsed.object.get("config") orelse return error.StreamInfoRefused;
+        if (cfg_value != .object) return error.StreamInfoRefused;
+        var cfg = cfg_value.object;
+        const have: i64 = if (cfg.get("num_replicas")) |v| (if (v == .integer) v.integer else 1) else 1;
+        if (have == replicas.count) continue;
+        log.info("🛠️ {s} replicas {d} → {d}", .{ name, have, replicas.count });
+        try cfg.put(a, "num_replicas", .{ .integer = replicas.count });
+        var out: std.Io.Writer.Allocating = .init(a);
+        try std.json.Stringify.value(std.json.Value{ .object = cfg }, .{}, &out.writer);
+        const res = try conn.request(try std.fmt.allocPrint(a, "{s}.STREAM.UPDATE.{s}", .{ api, name }), out.written(), timeout);
+        defer res.deinit();
+        const answer = try std.json.parseFromSliceLeaky(struct { @"error": ?struct { description: []const u8 = "" } = null }, a, res.data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+        if (answer.@"error") |e| {
+            log.err("🔴 {s}: JetStream refused {d} replicas: {s}", .{ name, replicas.count, e.description });
+            return error.ReplicasRefused;
+        }
+        moved += 1;
+    }
+    log.info("🧬 {d} stream(s), {d} copies each{s}", .{ names.items.len, replicas.count, if (moved > 0) " (some were just changed)" else "" });
 }
 
 fn reconcileCdcStreams(
@@ -3226,6 +3292,7 @@ fn reconcileCdcStreams(
             const subj = try std.fmt.allocPrint(allocator, "{s}.{s}.>", .{ topo.subject_cdc_prefix, tenant });
             defer allocator.free(subj);
             var res = try js.addStream(.{
+                .num_replicas = replicas.count,
                 .name = stream_name,
                 .subjects = &.{subj},
                 .max_age = limits.max_age_seconds * std.time.ns_per_s,
@@ -3266,6 +3333,7 @@ fn reconcileCdcStreams(
         }
     } else |_| {
         var res = try js.addStream(.{
+            .num_replicas = replicas.count,
             .name = topo.cdc_stream_public,
             .subjects = wanted.items,
             .max_age = limits.max_age_seconds * std.time.ns_per_s,
@@ -3302,6 +3370,7 @@ test {
     _ = @import("init_sql.zig");
     _ = @import("http_server.zig");
     _ = @import("leaf_scope.zig");
+    _ = @import("replicas.zig");
     _ = @import("mutation_admission.zig");
     _ = @import("receipts.zig");
     _ = @import("ordered_ingress.zig");
