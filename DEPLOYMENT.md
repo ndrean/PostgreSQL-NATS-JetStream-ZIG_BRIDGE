@@ -182,7 +182,7 @@ The preferred topology is the daemon colocated with the NATS server over TLS (as
 
 **Multiple instances**: possible, not recommended yet; see [Running the Bridge](#running-the-bridge).
 
-**A NATS cluster**: three nats-servers joined by routes, so that the hub survives the loss of one. Set `NATS_REPLICAS=3` for the bridge and for admission: every stream, KV bucket and object store then keeps three copies, and the streams that already exist are changed at the bridge's next boot. With `NATS_REPLICAS` above the cluster's size, or on a lone server, the bridge refuses to start. Each member's `cluster` block needs `no_advertise: true`, so that enrolled clients keep the server list they were given. Tested by `scripts/scenarios/stream_replicas.py`.
+**A NATS cluster**: three nats-servers joined by routes, so that the hub survives the loss of one. Set `NATS_REPLICAS=3` for the bridge and for admission: every stream, KV bucket and object store then keeps three copies, and the streams that already exist are changed at the bridge's next boot. With `NATS_REPLICAS` above the cluster's size, or on a lone server, the bridge refuses to start. List the three members in `NATS_URL` (the local one first) and in `ENROLL_NATS_URL`, comma-separated: the bridge, admission and the clients then move to another member when theirs is lost. Each member's `cluster` block needs `no_advertise: true`, so that enrolled clients keep the server list they were given. `storm/cluster/` holds a rehearsal kit for three machines. Tested by `scripts/scenarios/stream_replicas.py`.
 
 ## A standby for the reads
 

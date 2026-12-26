@@ -107,7 +107,8 @@ const usage =
     \\  BRIDGE_BIND           telemetry bind address (default 127.0.0.1). Every
     \\                        endpoint is unauthenticated, so 0.0.0.0 exposes table
     \\                        names, lag and throughput to anything that can reach it.
-    \\  NATS_URL              nats://[user:pass@]host[:port] or tls://… (default: localhost)
+    \\  NATS_URL              nats://[user:pass@]host[:port] or tls://… (default: localhost);
+    \\                        a cluster: a comma-separated list, the local member first
     \\  NATS_BRIDGE_NKEY_SEED        NATS nkey seed
     \\  NATS_CREDS            path to a .creds file (operator/JWT mode; wins over the seed)
     \\  NATS_TLS_CA           with tls://: a PEM CA bundle (default: the system trust store)

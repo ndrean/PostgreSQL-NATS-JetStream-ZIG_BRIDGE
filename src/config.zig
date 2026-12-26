@@ -103,11 +103,30 @@ pub const Nats = struct {
         /// leaf link: every API subject becomes `$JS.<domain>.API.`, the grants
         /// `--init-nats` mints say the same, and /enroll hands the name to clients.
         js_domain: ?[]const u8 = null,
+        /// The other servers of a cluster, as NATS_URL listed them after the first
+        /// (`nats://a:4222,nats://b:4222,…`): handed to the library as they are, so every
+        /// connection can fail over. `host`/`port` stay the first, for logs.
+        others: []const u8 = "",
 
         pub const ParseError = error{ MissingScheme, BadPort };
 
-        /// Parse `nats://[user:pass@]host[:port]` or `tls://[user:pass@]host[:port]`.
-        pub fn parseUrl(url: []const u8) ParseError!Endpoint {
+        /// Parse `nats://[user:pass@]host[:port]` or `tls://[user:pass@]host[:port]`, or a
+        /// comma-separated list of them (a cluster): the first is the address, each other
+        /// one is checked the same way.
+        pub fn parseUrl(list: []const u8) ParseError!Endpoint {
+            const comma = std.mem.findScalar(u8, list, ',') orelse list.len;
+            const url = std.mem.trim(u8, list[0..comma], " \t");
+            const others = if (comma < list.len) std.mem.trim(u8, list[comma + 1 ..], " \t,") else "";
+            var it = std.mem.splitScalar(u8, others, ',');
+            while (it.next()) |other| if (others.len > 0) {
+                _ = try parseOne(std.mem.trim(u8, other, " \t"));
+            };
+            var out = try parseOne(url);
+            out.others = others;
+            return out;
+        }
+
+        fn parseOne(url: []const u8) ParseError!Endpoint {
             const plain = "nats://";
             const secure = "tls://";
             const is_tls = std.mem.startsWith(u8, url, secure);
@@ -163,7 +182,7 @@ pub const Nats = struct {
         /// The URL nats.zig dials: the scheme carries the TLS decision, the userinfo
         /// stays out (credentials go through the options, never a string that gets logged).
         pub fn dialUrl(self: Endpoint, a: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
-            return std.fmt.allocPrint(a, "{s}://{s}:{d}", .{ if (self.tls) "tls" else "nats", self.host, self.port });
+            return std.fmt.allocPrint(a, "{s}://{s}:{d}{s}{s}", .{ if (self.tls) "tls" else "nats", self.host, self.port, if (self.others.len > 0) "," else "", self.others });
         }
     };
 
@@ -1010,6 +1029,14 @@ test "Endpoint.parseUrl: rejects what it cannot resolve" {
     try std.testing.expectError(error.MissingScheme, Nats.Endpoint.parseUrl("127.0.0.1:4222"));
     try std.testing.expectError(error.MissingScheme, Nats.Endpoint.parseUrl("https://host:4222"));
     try std.testing.expectError(error.BadPort, Nats.Endpoint.parseUrl("nats://host:not-a-port"));
+    // a cluster: the first server is the address, the others are dialed too, each checked
+    const many = try Nats.Endpoint.parseUrl("nats://127.0.0.1:4222, nats://b.example:4222,nats://c.example:4223");
+    try std.testing.expectEqualStrings("127.0.0.1", many.host);
+    const dial = try many.dialUrl(std.testing.allocator);
+    defer std.testing.allocator.free(dial);
+    try std.testing.expectEqualStrings("nats://127.0.0.1:4222,nats://b.example:4222,nats://c.example:4223", dial);
+    try std.testing.expectError(error.BadPort, Nats.Endpoint.parseUrl("nats://a:4222,nats://b:port"));
+    try std.testing.expectError(error.MissingScheme, Nats.Endpoint.parseUrl("nats://a:4222,b:4222"));
 }
 
 test "Endpoint.parseUrl: tls:// is TLS, nats:// is not, and the dial URL keeps the scheme (§10fz)" {
