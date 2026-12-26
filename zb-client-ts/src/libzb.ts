@@ -6180,7 +6180,7 @@ export class ZeBridge {
       return m ? (m.header?.get?.('Nats-Msg-Id') || null) : '';
     } catch (e: any) {
       if (e?.code === '404' || e?.code === 404 || /no message found|not found/i.test(String(e?.message ?? e))) return '';
-      if (!this.msgCheckOff) this.appendLog('SYNC', `${stream}: the message at ${seq} cannot be read (${e?.message ?? e}) — a stream NATS rewrote after a power loss would go unnoticed; the hub's client grants may need bridge --init-nats --update`, 'WARNING');
+      if (!this.msgCheckOff) this.appendLog('SYNC', `${stream}: the message at ${seq} cannot be read (${e?.message ?? e}) — the power-loss check is skipped this pass. Expected during a NATS leader election; if it repeats while NATS is healthy, the hub's client grants may need bridge --init-nats --update`, 'WARNING');
       this.msgCheckOff = true;
       return null;
     }
